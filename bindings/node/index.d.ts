@@ -22,6 +22,9 @@ export interface Config {
   handshakeTimeoutMs?: number;
   maxConnections?: number;
   maxPendingDatagrams?: number;
+  maxIncomingBidirectionalStreams?: number;
+  maxIncomingUnidirectionalStreams?: number;
+  streamSendQueueBytes?: number;
   path?: string;
   origin?: string;
   authority?: string;
@@ -52,6 +55,20 @@ export interface ServerStatistics {
   protocol_errors: bigint;
   certificate_reloads: bigint;
   certificate_reload_errors: bigint;
+  streams_opened: bigint;
+  streams_accepted: bigint;
+  streams_rejected: bigint;
+  streams_closed: bigint;
+  active_streams: bigint;
+  stream_bytes_received: bigint;
+  stream_chunks_received: bigint;
+  stream_bytes_sent: bigint;
+  stream_sends: bigint;
+  stream_send_rejected_size: bigint;
+  stream_send_rejected_queue: bigint;
+  stream_send_rejected_state: bigint;
+  stream_send_errors: bigint;
+  stream_queued_bytes: bigint;
   bridge_dropped_datagrams: bigint;
   bridge_dropped_logs: bigint;
 }
@@ -68,8 +85,35 @@ export interface SessionStatistics {
   datagrams_lost: bigint;
   datagrams_canceled: bigint;
   callback_errors: bigint;
+  streams_opened: bigint;
+  streams_accepted: bigint;
+  streams_rejected: bigint;
+  streams_closed: bigint;
+  active_streams: bigint;
+  stream_bytes_received: bigint;
+  stream_chunks_received: bigint;
+  stream_bytes_sent: bigint;
+  stream_sends: bigint;
+  stream_send_rejected_size: bigint;
+  stream_send_rejected_queue: bigint;
+  stream_send_rejected_state: bigint;
+  stream_send_errors: bigint;
+  stream_queued_bytes: bigint;
   bridge_dropped_datagrams: bigint;
 }
+export interface StreamStatistics {
+  bytes_received: bigint;
+  chunks_received: bigint;
+  bytes_sent: bigint;
+  sends: bigint;
+  send_rejected_size: bigint;
+  send_rejected_queue: bigint;
+  send_rejected_state: bigint;
+  send_errors: bigint;
+  queued_bytes: bigint;
+  callback_errors: bigint;
+}
+export type StreamSendResult = DatagramResult;
 export type Statistics = ServerStatistics;
 export interface TransportStatistics {
   available: boolean;
@@ -87,6 +131,23 @@ export interface TransportStatistics {
   receive_dropped_packets: bigint;
   receive_decryption_failures: bigint;
 }
+export class Stream extends EventEmitter {
+  private constructor();
+  /** QUIC stream id; null until MsQuic starts a server-opened stream. */
+  readonly id: bigint | null;
+  readonly sessionId: bigint;
+  readonly bidirectional: boolean;
+  /** True when opened by the server. */
+  readonly local: boolean;
+  send(data: Buffer, options?: { fin?: boolean }): StreamSendResult;
+  finish(): StreamSendResult;
+  reset(code?: number): void;
+  stopSending(code?: number): void;
+  getStatistics(): StreamStatistics;
+  on(event: 'data', listener: (data: Buffer) => void): this;
+  on(event: 'drain' | 'finish' | 'close', listener: () => void): this;
+  on(event: 'reset' | 'stopSending', listener: (code: number | undefined) => void): this;
+}
 export class Session extends EventEmitter {
   private constructor();
   readonly id: bigint;
@@ -94,9 +155,12 @@ export class Session extends EventEmitter {
   readonly closed: boolean;
   send(data: Buffer): DatagramResult;
   close(): void;
+  openBidirectionalStream(): Stream | null;
+  openUnidirectionalStream(): Stream | null;
   statistics(): SessionStatistics;
   transportStatistics(): TransportStatistics;
   on(event: 'datagram', listener: (data: Buffer) => void): this;
+  on(event: 'stream', listener: (stream: Stream) => void): this;
   on(event: 'close', listener: () => void): this;
 }
 export class Server extends EventEmitter {

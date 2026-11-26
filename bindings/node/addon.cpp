@@ -21,12 +21,24 @@ struct SessionHandle
     std::atomic<uint64_t> dropped_datagrams{0};
     std::atomic<bool> closed{false};
 };
+struct StreamHandle
+{
+    libwt::StreamPtr stream;
+    uint64_t bridge_id = 0; // Bridge-assigned: the QUIC id is unknown for new local streams.
+    uint64_t session_id = 0;
+    // Guarded by Native::mutex.
+    size_t buffered = 0; // Received bytes queued for JavaScript.
+    bool paused = false; // Native data handler removed; QUIC flow control holds the peer.
+    bool drain_queued = false;
+};
 struct Event
 {
     std::string type;
     uint64_t id = 0;
     std::vector<uint8_t> data;
     std::shared_ptr<SessionHandle> handle;
+    std::shared_ptr<StreamHandle> stream;
+    std::optional<uint32_t> code;
     std::optional<libwt::LogRecord> record;
     Event(std::string kind, uint64_t session_id, std::shared_ptr<SessionHandle> session)
         : type(std::move(kind)), id(session_id), handle(std::move(session))
@@ -49,6 +61,12 @@ struct Native
     size_t datagram_limit = 1024;
     size_t queued_logs = 0;
     size_t dropped_logs = 0;
+    std::unordered_map<uint64_t, std::shared_ptr<StreamHandle>> streams;
+    uint64_t next_stream = 1;
+    // Per-stream receive backpressure: pause above High, resume once JavaScript has
+    // consumed the queue (at or below Low).
+    static constexpr size_t StreamHigh = 256 * 1024;
+    static constexpr size_t StreamLow = 64 * 1024;
     static constexpr size_t LogLimit = 256;
     std::unique_ptr<libwt::Server> server;
     ~Native()
@@ -206,6 +224,21 @@ napi_value WrapSession(napi_env env, const std::shared_ptr<SessionHandle> &handl
     return value;
 }
 
+#define STREAM_FIELDS                                                                              \
+    FIELD(streams_opened);                                                                         \
+    FIELD(streams_accepted);                                                                       \
+    FIELD(streams_rejected);                                                                       \
+    FIELD(streams_closed);                                                                         \
+    FIELD(active_streams);                                                                         \
+    FIELD(stream_bytes_received);                                                                  \
+    FIELD(stream_chunks_received);                                                                 \
+    FIELD(stream_bytes_sent);                                                                      \
+    FIELD(stream_sends);                                                                           \
+    FIELD(stream_send_rejected_size);                                                              \
+    FIELD(stream_send_rejected_queue);                                                             \
+    FIELD(stream_send_rejected_state);                                                             \
+    FIELD(stream_send_errors);                                                                     \
+    FIELD(stream_queued_bytes);
 napi_value Stats(napi_env env, const libwt::ServerStatistics &s)
 {
     auto value = Object(env);
@@ -235,6 +268,7 @@ napi_value Stats(napi_env env, const libwt::ServerStatistics &s)
     FIELD(protocol_errors);
     FIELD(certificate_reloads);
     FIELD(certificate_reload_errors);
+    STREAM_FIELDS
 #undef FIELD
     return value;
 }
@@ -254,9 +288,28 @@ napi_value SessionStatsValue(napi_env env, const libwt::SessionStatistics &s)
     FIELD(datagrams_lost);
     FIELD(datagrams_canceled);
     FIELD(callback_errors);
+    STREAM_FIELDS
 #undef FIELD
     return value;
 }
+napi_value StreamStatsValue(napi_env env, const libwt::StreamStatistics &s)
+{
+    auto value = Object(env);
+#define FIELD(name) SetBig(env, value, #name, s.name)
+    FIELD(bytes_received);
+    FIELD(chunks_received);
+    FIELD(bytes_sent);
+    FIELD(sends);
+    FIELD(send_rejected_size);
+    FIELD(send_rejected_queue);
+    FIELD(send_rejected_state);
+    FIELD(send_errors);
+    FIELD(queued_bytes);
+    FIELD(callback_errors);
+#undef FIELD
+    return value;
+}
+#undef STREAM_FIELDS
 napi_value Transport(napi_env env, const libwt::TransportStatistics &s)
 {
     auto value = Object(env);
@@ -278,6 +331,52 @@ napi_value Transport(napi_env env, const libwt::TransportStatistics &s)
 #undef FIELD
     return value;
 }
+std::shared_ptr<StreamHandle> UnwrapStream(napi_env env, napi_value object)
+{
+    std::shared_ptr<StreamHandle> *result = nullptr;
+    Check(env, napi_unwrap(env, object, reinterpret_cast<void **>(&result)));
+    if (!result)
+        throw std::invalid_argument("Invalid stream handle");
+    return *result;
+}
+void FinalizeStream(napi_env, void *data, void *)
+{
+    delete static_cast<std::shared_ptr<StreamHandle> *>(data);
+}
+napi_value WrapStream(napi_env env, const std::shared_ptr<StreamHandle> &handle)
+{
+    auto value = Object(env);
+    auto pointer = std::make_unique<std::shared_ptr<StreamHandle>>(handle);
+    Check(env, napi_wrap(env, value, pointer.get(), FinalizeStream, nullptr, nullptr));
+    pointer.release();
+    return value;
+}
+napi_value Optional(napi_env env, bool present, uint64_t value)
+{
+    napi_value result;
+    if (!present)
+    {
+        Check(env, napi_get_null(env, &result));
+        return result;
+    }
+    return Big(env, value);
+}
+// Static facts about a stream; `id` is null until MsQuic assigns it.
+napi_value StreamInfo(napi_env env, const StreamHandle &handle)
+{
+    auto value = Object(env);
+    const auto id = handle.stream->Id();
+    Set(env, value, "id", Optional(env, id != UINT64_MAX, id));
+    SetBig(env, value, "sessionId", handle.session_id);
+    SetBool(env, value, "bidirectional", handle.stream->IsBidirectional());
+    SetBool(env, value, "local", handle.stream->IsLocal());
+    return value;
+}
+const char *ResultName(libwt::DatagramResult result)
+{
+    static const char *names[] = {"accepted", "size", "queue", "state", "error"};
+    return names[static_cast<unsigned>(result)];
+}
 napi_value Guard(napi_env env, const std::function<napi_value()> &run)
 {
     try
@@ -290,6 +389,76 @@ napi_value Guard(napi_env env, const std::function<napi_value()> &run)
         return nullptr;
     }
 }
+// Native stream callbacks only copy into the shared event queue; they never block.
+void InstallData(Native *state, const std::shared_ptr<StreamHandle> &handle)
+{
+    handle->stream->SetDataHandler(
+        [state, id = handle->bridge_id](libwt::Stream &stream, const uint8_t *data, size_t size)
+        {
+            bool pause = false;
+            {
+                std::lock_guard<std::mutex> lock(state->mutex);
+                auto found = state->streams.find(id);
+                if (found == state->streams.end())
+                    return;
+                auto &handle = found->second;
+                // Reliable bytes are never dropped, even past the soft bound.
+                Event event{"stream-data", id, {}};
+                event.data.assign(data, data + size);
+                event.stream = handle;
+                state->events.push_back(std::move(event));
+                handle->buffered += size;
+                if (handle->buffered > Native::StreamHigh && !handle->paused)
+                    pause = handle->paused = true;
+            }
+            // MsQuic re-delivers unconsumed data once a handler is set again (Poll).
+            if (pause)
+                stream.SetDataHandler(nullptr);
+        });
+}
+std::shared_ptr<StreamHandle> RegisterStream(Native *state, const libwt::StreamPtr &stream,
+                                             uint64_t session_id, bool incoming)
+{
+    auto handle = std::make_shared<StreamHandle>();
+    handle->stream = stream;
+    handle->session_id = session_id;
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        handle->bridge_id = state->next_stream++;
+        state->streams.emplace(handle->bridge_id, handle);
+        if (incoming)
+            state->events.emplace_back("stream", handle->bridge_id, nullptr).stream = handle;
+    }
+    // Handlers are installed immediately so nothing is missed; native does not replay.
+    stream->SetEventHandler(
+        [state, id = handle->bridge_id](libwt::Stream &, const libwt::StreamEvent &event)
+        {
+            static const char *names[] = {"drain", "finish", "reset", "stop-sending",
+                                          "stream-close"};
+            std::lock_guard<std::mutex> lock(state->mutex);
+            auto found = state->streams.find(id);
+            if (found == state->streams.end())
+                return;
+            auto handle = found->second;
+            if (event.type == libwt::StreamEventType::Drained)
+            {
+                if (handle->drain_queued)
+                    return; // Coalesce; one pending notification covers any number.
+                handle->drain_queued = true;
+            }
+            // Stream lifecycle events are never dropped: their number per stream is
+            // small and streams are bounded by the native stream limits.
+            Event queued{names[static_cast<unsigned>(event.type)], id, {}};
+            queued.stream = handle;
+            queued.code = event.error_code;
+            state->events.push_back(std::move(queued));
+            if (event.type == libwt::StreamEventType::Closed)
+                state->streams.erase(found);
+        });
+    InstallData(state, handle);
+    return handle;
+}
+
 napi_value Create(napi_env env, napi_callback_info info)
 {
     return Guard(
@@ -323,6 +492,23 @@ napi_value Create(napi_env env, napi_callback_info info)
             if (!native->datagram_limit || native->datagram_limit > 65536)
                 throw std::invalid_argument("maxPendingDatagrams must be 1..65536");
             native->lifecycle_limit = config.max_connections * 2 + 64;
+            const auto bidirectional =
+                OptionalUint(env, config_value, "maxIncomingBidirectionalStreams",
+                             config.max_incoming_bidirectional_streams);
+            const auto unidirectional =
+                OptionalUint(env, config_value, "maxIncomingUnidirectionalStreams",
+                             config.max_incoming_unidirectional_streams);
+            if (bidirectional > UINT16_MAX)
+                throw std::invalid_argument("maxIncomingBidirectionalStreams exceeds 65535");
+            if (unidirectional > UINT16_MAX)
+                throw std::invalid_argument("maxIncomingUnidirectionalStreams exceeds 65535");
+            config.max_incoming_bidirectional_streams = static_cast<uint16_t>(bidirectional);
+            config.max_incoming_unidirectional_streams = static_cast<uint16_t>(unidirectional);
+            config.stream_send_queue_bytes =
+                OptionalUint(env, config_value, "streamSendQueueBytes",
+                             static_cast<uint32_t>(config.stream_send_queue_bytes));
+            if (!config.stream_send_queue_bytes)
+                throw std::invalid_argument("streamSendQueueBytes must be 1..4294967295");
             const auto path = OptionalText(env, config_value, "path", "/echo");
             const auto origin = OptionalText(env, config_value, "origin");
             const auto authority = OptionalText(env, config_value, "authority");
@@ -360,6 +546,23 @@ napi_value Create(napi_env env, napi_callback_info info)
                     session->Close();
                     return;
                 }
+                // Installed here, inside on_session, so no incoming stream is missed.
+                session->SetStreamHandler(
+                    [state](libwt::Session &owner, const libwt::StreamPtr &stream)
+                    {
+                        const auto session_id = owner.Id();
+                        {
+                            std::lock_guard<std::mutex> lock(state->mutex);
+                            if (!state->sessions.count(session_id))
+                            {
+                                // Not exposed to JavaScript (closing or never published).
+                                stream->StopSending(0);
+                                stream->Reset(0);
+                                return;
+                            }
+                        }
+                        RegisterStream(state, stream, session_id, true);
+                    });
                 session->SetDatagramHandler(
                     [state, id = session->Id()](libwt::Session &, const uint8_t *data, size_t size)
                     {
@@ -449,66 +652,97 @@ napi_value Reload(napi_env env, napi_callback_info info)
 }
 napi_value Poll(napi_env env, napi_callback_info info)
 {
-    return Guard(env,
-                 [&]
-                 {
-                     auto args = Args(env, info, 1);
-                     auto *state = Unwrap(env, args[0]);
-                     std::deque<Event> events;
-                     {
-                         std::lock_guard<std::mutex> lock(state->mutex);
-                         events.swap(state->events);
-                         for (const auto &event : events)
-                         {
-                             if (event.type == "datagram")
-                                 --state->queued_datagrams;
-                             else if (event.type == "log")
-                                 --state->queued_logs;
-                             else
-                                 --state->lifecycle_used;
-                         }
-                     }
-                     napi_value array;
-                     Check(env, napi_create_array_with_length(env, events.size(), &array));
-                     uint32_t index = 0;
-                     for (const auto &event : events)
-                     {
-                         auto item = Object(env);
-                         Set(env, item, "type", String(env, event.type));
-                         if (event.type == "log")
-                         {
-                             const auto &record = *event.record;
-                             Set(env, item, "level",
-                                 String(env, record.level == libwt::LogLevel::Warning ? "warning"
-                                                                                      : "error"));
-                             Set(env, item, "message", String(env, record.message));
-                             if (record.session_id)
-                                 SetBig(env, item, "sessionId", *record.session_id);
-                         }
-                         else
-                         {
-                             SetBig(env, item, "id", event.id);
-                             if (event.type == "datagram")
-                             {
-                                 napi_value buffer;
-                                 void *copied;
-                                 Check(env, napi_create_buffer_copy(
-                                                env, event.data.size(),
-                                                event.data.empty() ? nullptr : event.data.data(),
-                                                &copied, &buffer));
-                                 Set(env, item, "data", buffer);
-                             }
-                             if (event.type == "session")
-                             {
-                                 Set(env, item, "handle", WrapSession(env, event.handle));
-                                 Set(env, item, "request",
-                                     RequestValue(env, event.handle->session->GetRequest()));
-                             }
-                         }
-                         Check(env, napi_set_element(env, array, index++, item));
-                     }
-                     return array;
-                 });
+    return Guard(
+        env,
+        [&]
+        {
+            auto args = Args(env, info, 1);
+            auto *state = Unwrap(env, args[0]);
+            std::deque<Event> events;
+            std::vector<std::shared_ptr<StreamHandle>> resume;
+            {
+                std::lock_guard<std::mutex> lock(state->mutex);
+                events.swap(state->events);
+                for (const auto &event : events)
+                {
+                    if (event.type == "datagram")
+                        --state->queued_datagrams;
+                    else if (event.type == "log")
+                        --state->queued_logs;
+                    else if (event.stream) // Stream events are not lifecycle-limited.
+                    {
+                        if (event.type == "stream-data")
+                            event.stream->buffered -= event.data.size();
+                        else if (event.type == "drain")
+                            event.stream->drain_queued = false;
+                    }
+                    else
+                        --state->lifecycle_used;
+                }
+                for (auto &entry : state->streams)
+                    if (entry.second->paused && entry.second->buffered <= Native::StreamLow)
+                    {
+                        entry.second->paused = false;
+                        resume.push_back(entry.second);
+                    }
+            }
+            for (const auto &handle : resume)
+                InstallData(state, handle);
+            napi_value array;
+            Check(env, napi_create_array_with_length(env, events.size(), &array));
+            uint32_t index = 0;
+            for (const auto &event : events)
+            {
+                auto item = Object(env);
+                Set(env, item, "type", String(env, event.type));
+                if (event.type == "log")
+                {
+                    const auto &record = *event.record;
+                    Set(env, item, "level",
+                        String(env,
+                               record.level == libwt::LogLevel::Warning ? "warning" : "error"));
+                    Set(env, item, "message", String(env, record.message));
+                    if (record.session_id)
+                        SetBig(env, item, "sessionId", *record.session_id);
+                }
+                else
+                {
+                    SetBig(env, item, "id", event.id);
+                    if (event.stream)
+                    {
+                        if (event.type == "stream")
+                        {
+                            Set(env, item, "handle", WrapStream(env, event.stream));
+                            Set(env, item, "info", StreamInfo(env, *event.stream));
+                        }
+                        if (event.code)
+                        {
+                            napi_value code;
+                            Check(env, napi_create_uint32(env, *event.code, &code));
+                            Set(env, item, "code", code);
+                        }
+                    }
+                    if (event.type == "datagram" || event.type == "stream-data")
+                    {
+                        napi_value buffer;
+                        void *copied;
+                        Check(env, napi_create_buffer_copy(env, event.data.size(),
+                                                           event.data.empty() ? nullptr
+                                                                              : event.data.data(),
+                                                           &copied, &buffer));
+                        Set(env, item, "data", buffer);
+                    }
+                    if (event.type == "session")
+                    {
+                        Set(env, item, "handle", WrapSession(env, event.handle));
+                        Set(env, item, "request",
+                            RequestValue(env, event.handle->session->GetRequest()));
+                    }
+                }
+                Check(env, napi_set_element(env, array, index++, item));
+            }
+            return array;
+        });
 }
 napi_value Send(napi_env env, napi_callback_info info)
 {
@@ -524,9 +758,7 @@ napi_value Send(napi_env env, napi_callback_info info)
                      void *data;
                      size_t size;
                      Check(env, napi_get_buffer_info(env, args[1], &data, &size));
-                     auto result = handle->session->TrySendDatagram(data, size);
-                     const char *names[] = {"accepted", "size", "queue", "state", "error"};
-                     return String(env, names[static_cast<unsigned>(result)]);
+                     return String(env, ResultName(handle->session->TrySendDatagram(data, size)));
                  });
 }
 napi_value Close(napi_env env, napi_callback_info info)
@@ -539,6 +771,92 @@ napi_value Close(napi_env env, napi_callback_info info)
                      if (!handle->closed)
                          handle->session->Close();
                      return Undefined(env);
+                 });
+}
+napi_value OpenStream(napi_env env, napi_callback_info info)
+{
+    return Guard(env,
+                 [&]
+                 {
+                     auto args = Args(env, info, 3);
+                     auto handle = UnwrapSession(env, args[0]);
+                     bool bidirectional;
+                     Check(env, napi_get_value_bool(env, args[1], &bidirectional));
+                     auto *state = Unwrap(env, args[2]);
+                     auto stream = bidirectional ? handle->session->OpenBidirectionalStream()
+                                                 : handle->session->OpenUnidirectionalStream();
+                     napi_value result;
+                     if (!stream)
+                     {
+                         Check(env, napi_get_null(env, &result));
+                         return result;
+                     }
+                     auto stream_handle =
+                         RegisterStream(state, stream, handle->session->Id(), false);
+                     result = Object(env);
+                     Set(env, result, "handle", WrapStream(env, stream_handle));
+                     Set(env, result, "info", StreamInfo(env, *stream_handle));
+                     SetBig(env, result, "id", stream_handle->bridge_id);
+                     return result;
+                 });
+}
+napi_value StreamSend(napi_env env, napi_callback_info info)
+{
+    return Guard(env,
+                 [&]
+                 {
+                     auto args = Args(env, info, 3);
+                     auto handle = UnwrapStream(env, args[0]);
+                     bool is_buffer;
+                     Check(env, napi_is_buffer(env, args[1], &is_buffer));
+                     if (!is_buffer)
+                         throw std::invalid_argument("Stream data must be a Buffer");
+                     void *data;
+                     size_t size;
+                     Check(env, napi_get_buffer_info(env, args[1], &data, &size));
+                     bool fin;
+                     Check(env, napi_get_value_bool(env, args[2], &fin));
+                     return String(env, ResultName(handle->stream->Send(data, size, fin)));
+                 });
+}
+napi_value StreamAction(napi_env env, napi_callback_info info)
+{
+    // (handle, action, code): 0 finish, 1 reset, 2 stopSending.
+    return Guard(env,
+                 [&]
+                 {
+                     auto args = Args(env, info, 3);
+                     auto handle = UnwrapStream(env, args[0]);
+                     uint32_t action, code;
+                     Check(env, napi_get_value_uint32(env, args[1], &action));
+                     Check(env, napi_get_value_uint32(env, args[2], &code));
+                     if (action == 0)
+                         return String(env, ResultName(handle->stream->Finish()));
+                     if (action == 1)
+                         handle->stream->Reset(code);
+                     else
+                         handle->stream->StopSending(code);
+                     return Undefined(env);
+                 });
+}
+napi_value StreamStats(napi_env env, napi_callback_info info)
+{
+    return Guard(env,
+                 [&]
+                 {
+                     auto args = Args(env, info, 1);
+                     return StreamStatsValue(env,
+                                             UnwrapStream(env, args[0])->stream->GetStatistics());
+                 });
+}
+napi_value StreamId(napi_env env, napi_callback_info info)
+{
+    return Guard(env,
+                 [&]
+                 {
+                     auto args = Args(env, info, 1);
+                     const auto id = UnwrapStream(env, args[0])->stream->Id();
+                     return Optional(env, id != UINT64_MAX, id);
                  });
 }
 napi_value ServerStats(napi_env env, napi_callback_info info)
@@ -607,8 +925,13 @@ napi_value Init(napi_env env, napi_value exports)
          nullptr},
         {"transportStatistics", nullptr, TransportStats, nullptr, nullptr, nullptr, napi_default,
          nullptr},
-        {"sessionClosed", nullptr, SessionClosed, nullptr, nullptr, nullptr, napi_default,
-         nullptr}};
+        {"sessionClosed", nullptr, SessionClosed, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"openStream", nullptr, OpenStream, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"streamSend", nullptr, StreamSend, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"streamAction", nullptr, StreamAction, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"streamStatistics", nullptr, StreamStats, nullptr, nullptr, nullptr, napi_default,
+         nullptr},
+        {"streamId", nullptr, StreamId, nullptr, nullptr, nullptr, napi_default, nullptr}};
     Check(env, napi_define_properties(env, exports, sizeof(methods) / sizeof(methods[0]), methods));
     return exports;
 }

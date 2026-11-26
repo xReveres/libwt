@@ -104,6 +104,28 @@ Call `stop()` during application shutdown. Listener exceptions propagate through
 callback. Avoid waiting in callbacks for an application thread that is itself
 waiting for `Stop()`. Keep captured state alive until shutdown completes.
 
+## Streams
+
+**An incoming stream is rejected.** Set `SetStreamHandler` in `on_session`; without
+one, client-opened streams are rejected (`streams_rejected`). Also check
+`max_incoming_bidirectional_streams` / `max_incoming_unidirectional_streams`: excess
+concurrent streams are reset with `H3_REQUEST_REJECTED`.
+
+**Stream messages arrive merged or split.** Streams are byte streams with no message
+boundaries. Frame messages in the application; see the [length-prefix example](api.md#streams).
+
+**Stream `Send` returns `Queue`.** The per-stream queue (`stream_send_queue_bytes`) is
+full. Wait for the `Drained` event instead of retrying in a loop. `Size` means the
+payload exceeds the whole queue limit: split it across sends or raise the limit.
+
+**Stream data stops arriving.** A null data handler pauses receiving and QUIC flow
+control holds the peer back; setting a handler resumes it. Events that occurred before
+an event handler was set are not replayed.
+
+**Opening a stream returns `nullptr` or the stream closes immediately.** `nullptr` means
+the session is closed. If the peer's stream limit is reached, the stream reports a
+`Closed` event without data.
+
 ## Tests and tooling
 
 **An echo example exits with code 4 after working.** Both example servers contain

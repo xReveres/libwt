@@ -1,37 +1,71 @@
 <!doctype html>
 <html lang="en">
   <meta charset="utf-8" />
-  <title>libwt datagram client</title>
+  <title>libwt WebTransport client</title>
   <label>Server port <input id="port" type="number" value="4433" /></label>
   <label>SHA-256 certificate hash (hex) <input id="hash" size="70" /></label>
   <button id="connect">Connect and echo</button>
+  <button id="bidi">Bidirectional stream echo</button>
+  <button id="uni">Unidirectional stream echo</button>
   <pre id="status"></pre>
   <script>
     const status = document.querySelector('#status');
-    document.querySelector('#connect').onclick = async () => {
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
+    const connect = async () => {
+      const hex = document.querySelector('#hash').value.replaceAll(':', '').trim();
+      if (!/^[0-9a-fA-F]{64}$/.test(hex)) throw new Error('Enter a 32-byte SHA-256 hash');
+      const hash = Uint8Array.from(hex.match(/../g), (byte) => parseInt(byte, 16));
+      const port = Number(document.querySelector('#port').value);
+      const transport = new WebTransport(`https://127.0.0.1:${port}/echo`, {
+        serverCertificateHashes: [{ algorithm: 'sha-256', value: hash }],
+      });
+      transport.closed.catch(() => {});
+      await transport.ready;
+      return transport;
+    };
+    const readAll = async (readable) => {
+      let text = '';
+      const reader = readable.getReader();
+      for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read())
+        text += decoder.decode(chunk.value, { stream: true });
+      return text;
+    };
+    const run = (action) => async () => {
       let transport;
       try {
-        const hex = document.querySelector('#hash').value.replaceAll(':', '').trim();
-        if (!/^[0-9a-fA-F]{64}$/.test(hex)) throw new Error('Enter a 32-byte SHA-256 hash');
-        const hash = Uint8Array.from(hex.match(/../g), (byte) => parseInt(byte, 16));
-        const port = Number(document.querySelector('#port').value);
-        transport = new WebTransport(`https://127.0.0.1:${port}/echo`, {
-          serverCertificateHashes: [{ algorithm: 'sha-256', value: hash }],
-        });
-        transport.closed.catch(() => {});
-        await transport.ready;
-        const writer = transport.datagrams.writable.getWriter();
-        const reader = transport.datagrams.readable.getReader();
-        await writer.write(new TextEncoder().encode('hello libwt'));
-        const { value } = await reader.read();
-        status.textContent = `Echo: ${new TextDecoder().decode(value)}`;
-        writer.releaseLock();
-        reader.releaseLock();
+        transport = await connect();
+        status.textContent = await action(transport);
       } catch (error) {
         status.textContent = `Error: ${error.message}`;
       } finally {
         transport?.close();
       }
     };
+    document.querySelector('#connect').onclick = run(async (transport) => {
+      const writer = transport.datagrams.writable.getWriter();
+      const reader = transport.datagrams.readable.getReader();
+      await writer.write(encoder.encode('hello libwt'));
+      const { value } = await reader.read();
+      writer.releaseLock();
+      reader.releaseLock();
+      return `Echo: ${decoder.decode(value)}`;
+    });
+    // The server echoes bytes of a bidirectional stream and mirrors the FIN.
+    document.querySelector('#bidi').onclick = run(async (transport) => {
+      const stream = await transport.createBidirectionalStream();
+      const writer = stream.writable.getWriter();
+      await writer.write(encoder.encode('hello bidi stream'));
+      await writer.close();
+      return `Bidirectional echo: ${await readAll(stream.readable)}`;
+    });
+    // The server echoes a client unidirectional stream onto a server-opened one.
+    document.querySelector('#uni').onclick = run(async (transport) => {
+      const writer = (await transport.createUnidirectionalStream()).getWriter();
+      await writer.write(encoder.encode('hello uni stream'));
+      await writer.close();
+      const { value } = await transport.incomingUnidirectionalStreams.getReader().read();
+      return `Unidirectional echo: ${await readAll(value)}`;
+    });
   </script>
 </html>

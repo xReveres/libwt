@@ -88,6 +88,39 @@ Bytes Response(unsigned status)
     return Frame(HeadersFrame, block);
 }
 
+Bytes StreamHeader(bool bidirectional, uint64_t session_id)
+{
+    Bytes out;
+    WriteVarInt(out, bidirectional ? WebTransportStreamFrame : WebTransportUnidirectionalStream);
+    WriteVarInt(out, session_id);
+    return out;
+}
+
+bool ParseStreamHeader(const uint8_t *data, size_t size, size_t &offset, uint64_t &type,
+                       uint64_t &session_id)
+{
+    size_t cursor = offset;
+    if (!ReadVarInt(data, size, cursor, type) || !ReadVarInt(data, size, cursor, session_id))
+        return false;
+    offset = cursor;
+    return true;
+}
+
+uint64_t WebTransportErrorToHttp3(uint32_t code)
+{
+    return WebTransportApplicationErrorFirst + code + code / 0x1e;
+}
+
+bool Http3ToWebTransportError(uint64_t code, uint32_t &result)
+{
+    if (code < WebTransportApplicationErrorFirst || code > WebTransportApplicationErrorLast ||
+        (code - 0x21) % 0x1f == 0)
+        return false;
+    const uint64_t shifted = code - WebTransportApplicationErrorFirst;
+    result = static_cast<uint32_t>(shifted - shifted / 0x1f);
+    return true;
+}
+
 bool ParseSettings(const uint8_t *data, size_t size, PeerSettings &settings)
 {
     std::unordered_set<uint64_t> seen;

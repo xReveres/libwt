@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
-const { Server, Session } = require('./index');
+const { Server, Session, Stream } = require('./index');
 
 test('configuration and lifecycle', () => {
   assert.throws(() => new Server({ port: 65536 }), /port exceeds 65535/);
@@ -78,6 +78,9 @@ test('numeric configuration validates boundaries and reads each getter once', ()
     'handshakeTimeoutMs',
     'maxConnections',
     'maxPendingDatagrams',
+    'maxIncomingBidirectionalStreams',
+    'maxIncomingUnidirectionalStreams',
+    'streamSendQueueBytes',
   ]) {
     for (const value of [NaN, Infinity, -Infinity, -1, 1.5, 4294967296]) {
       assert.throws(() => new Server({ [name]: value }), name);
@@ -89,6 +92,9 @@ test('numeric configuration validates boundaries and reads each getter once', ()
     handshakeTimeoutMs: [0, 4294967295],
     maxConnections: [1, 65536],
     maxPendingDatagrams: [1, 65536],
+    maxIncomingBidirectionalStreams: [0, 65535],
+    maxIncomingUnidirectionalStreams: [0, 65535],
+    streamSendQueueBytes: [1, 4294967295],
   })) {
     for (const value of values) new Server({ [name]: value }).stop();
   }
@@ -101,6 +107,9 @@ test('numeric configuration validates boundaries and reads each getter once', ()
     handshakeTimeoutMs: 0,
     maxConnections: 1,
     maxPendingDatagrams: 1,
+    maxIncomingBidirectionalStreams: 1,
+    maxIncomingUnidirectionalStreams: 1,
+    streamSendQueueBytes: 1,
     path: '/echo',
     origin: '',
     authority: '',
@@ -201,4 +210,35 @@ test('native start, repeated start, stop, and restart with real timer', () => {
     server.start();
     server.stop();
   });
+});
+
+test('stream configuration bounds and API shape', () => {
+  assert.throws(() => new Server({ maxIncomingBidirectionalStreams: 65536 }), /65535/);
+  assert.throws(() => new Server({ maxIncomingUnidirectionalStreams: 65536 }), /65535/);
+  assert.throws(() => new Server({ streamSendQueueBytes: 0 }), /streamSendQueueBytes/);
+  assert.throws(() => new Stream(), /created by libwt/);
+  for (const name of ['openBidirectionalStream', 'openUnidirectionalStream'])
+    assert.equal(typeof Session.prototype[name], 'function', name);
+  for (const name of ['send', 'finish', 'reset', 'stopSending', 'getStatistics'])
+    assert.equal(typeof Stream.prototype[name], 'function', name);
+  const server = new Server({});
+  const stats = server.statistics();
+  for (const name of [
+    'streams_opened',
+    'streams_accepted',
+    'streams_rejected',
+    'streams_closed',
+    'active_streams',
+    'stream_bytes_received',
+    'stream_chunks_received',
+    'stream_bytes_sent',
+    'stream_sends',
+    'stream_send_rejected_size',
+    'stream_send_rejected_queue',
+    'stream_send_rejected_state',
+    'stream_send_errors',
+    'stream_queued_bytes',
+  ])
+    assert.equal(stats[name], 0n, name);
+  server.stop();
 });

@@ -57,6 +57,107 @@ int main()
          {Bytes{0x33, 1, 0x33, 1}, Bytes{2, 0}, Bytes{8, 2}, Bytes{0x33}, Bytes{0x33, 2}})
         REQUIRE(!ParseSettings(invalid.data(), invalid.size(), settings));
 
+    for (uint64_t draft : {WebTransportDraft02Setting, WebTransportDraft07Setting})
+    {
+        PeerSettings single;
+        Bytes only{0x33, 1};
+        WriteVarInt(only, draft);
+        WriteVarInt(only, 1);
+        REQUIRE(ParseSettings(only.data(), only.size(), single));
+        REQUIRE(single.datagrams && single.webtransport);
+    }
+    {
+        PeerSettings none;
+        const Bytes datagrams_only{0x33, 1};
+        REQUIRE(ParseSettings(datagrams_only.data(), datagrams_only.size(), none));
+        REQUIRE(none.datagrams && !none.webtransport);
+    }
+
+    // WebTransport stream preamble: 0x41 bidirectional, 0x54 unidirectional, then session id.
+    for (bool bidirectional : {true, false})
+        for (uint64_t session : {uint64_t(0), uint64_t(4), uint64_t(60), uint64_t(16380),
+                                 uint64_t(1) << 20, (uint64_t(1) << 40) + 4})
+        {
+            const Bytes header = StreamHeader(bidirectional, session);
+            const uint64_t expected = bidirectional ? 0x41 : 0x54;
+            REQUIRE(header[0] == 0x40 && header[1] == expected);
+            Bytes with_payload = header;
+            with_payload.push_back(0xaa);
+            size_t offset = 0;
+            uint64_t type = 0, decoded = 0;
+            REQUIRE(
+                ParseStreamHeader(with_payload.data(), with_payload.size(), offset, type, decoded));
+            REQUIRE(type == expected && decoded == session && offset == header.size());
+            for (size_t truncated = 0; truncated < header.size(); ++truncated)
+            {
+                size_t cursor = 0;
+                uint64_t t = 7, s = 9;
+                REQUIRE(!ParseStreamHeader(header.data(), truncated, cursor, t, s));
+                REQUIRE(cursor == 0);
+            }
+            // A non-zero starting offset is honored and preserved on failure.
+            Bytes shifted{0xee, 0xee};
+            shifted.insert(shifted.end(), header.begin(), header.end());
+            offset = 2;
+            REQUIRE(ParseStreamHeader(shifted.data(), shifted.size(), offset, type, decoded));
+            REQUIRE(decoded == session && offset == shifted.size());
+            offset = 2;
+            REQUIRE(!ParseStreamHeader(shifted.data(), shifted.size() - 1, offset, type, decoded));
+            REQUIRE(offset == 2);
+        }
+
+    // Error code mapping (draft-02 and draft-07 share it).
+    REQUIRE(WebTransportErrorToHttp3(0) == 0x52e4a40fa8db);
+    REQUIRE(WebTransportErrorToHttp3(0x1d) == 0x52e4a40fa8db + 0x1d);
+    REQUIRE(WebTransportErrorToHttp3(0x1e) == 0x52e4a40fa8db + 0x1f);
+    REQUIRE(WebTransportErrorToHttp3(0xffffffff) == 0x52e5ac983162);
+    {
+        uint32_t value = 99;
+        REQUIRE(Http3ToWebTransportError(0x52e4a40fa8db, value) && value == 0);
+        REQUIRE(Http3ToWebTransportError(0x52e4a40fa8db + 0x1d, value) && value == 0x1d);
+        REQUIRE(Http3ToWebTransportError(0x52e4a40fa8db + 0x1f, value) && value == 0x1e);
+        REQUIRE(Http3ToWebTransportError(0x52e5ac983162, value) && value == 0xffffffff);
+    }
+    auto sample = [](uint32_t code)
+    {
+        uint32_t decoded = ~code;
+        const uint64_t http3 = WebTransportErrorToHttp3(code);
+        REQUIRE(http3 >= WebTransportApplicationErrorFirst &&
+                http3 <= WebTransportApplicationErrorLast);
+        REQUIRE((http3 - 0x21) % 0x1f != 0); // Never a reserved GREASE codepoint.
+        REQUIRE(Http3ToWebTransportError(http3, decoded) && decoded == code);
+    };
+    for (uint32_t code = 0; code < 5000; ++code)
+        sample(code);
+    for (uint32_t code = 0xffffffff - 5000; code != 0; ++code)
+        sample(code);
+    for (uint64_t code = 1; code < 0xffffffff; code = code * 3 + 7)
+        sample(static_cast<uint32_t>(code));
+    {
+        // Mapping is strictly increasing, and no codepoint in range is skipped except reserved.
+        uint64_t previous = WebTransportErrorToHttp3(0);
+        for (uint32_t code = 1; code < 5000; ++code)
+        {
+            const uint64_t next = WebTransportErrorToHttp3(code);
+            REQUIRE(next == previous + 1 || next == previous + 2);
+            previous = next;
+        }
+        uint32_t value = 0;
+        size_t reserved = 0;
+        for (uint64_t code = WebTransportApplicationErrorFirst;
+             code < WebTransportApplicationErrorFirst + 5000; ++code)
+            if ((code - 0x21) % 0x1f == 0)
+            {
+                ++reserved;
+                REQUIRE(!Http3ToWebTransportError(code, value));
+            }
+        REQUIRE(reserved > 100);
+        for (uint64_t code :
+             {uint64_t(0), uint64_t(0x100), uint64_t(0x10b), WebTransportApplicationErrorFirst - 1,
+              WebTransportApplicationErrorLast + 1, UINT64_MAX})
+            REQUIRE(!Http3ToWebTransportError(code, value));
+    }
+
     Bytes block{0, 0};
     Literal(block, ":method", "CONNECT");
     Literal(block, ":scheme", "https");

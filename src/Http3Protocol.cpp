@@ -47,6 +47,19 @@ void Server::Impl::Connection::Process(Stream &stream)
     {
         if (!ReadVarInt(stream.input.data(), stream.input.size(), consumed, stream.kind))
             return;
+        if (stream.kind == WebTransportUnidirectionalStream)
+        {
+            size_t offset = 0;
+            uint64_t type, session_id;
+            stream.kind = UINT64_MAX; // Until the session ID is complete.
+            if (ParseStreamHeader(stream.input.data(), stream.input.size(), offset, type,
+                                  session_id))
+            {
+                stream.kind = WebTransportUnidirectionalStream;
+                AcceptStream(stream, session_id, offset);
+            }
+            return;
+        }
         if (stream.kind == ControlStream || stream.kind == QpackEncoderStream ||
             stream.kind == QpackDecoderStream)
         {
@@ -60,12 +73,11 @@ void Server::Impl::Connection::Process(Stream &stream)
         }
         else
         {
-            // This datagram-only API does not expose WT streams or server push.
+            // Server push and unknown stream types are not supported.
             stream.finished = true;
+            stream.input.clear();
             owner.api->StreamShutdown(stream.handle, QUIC_STREAM_SHUTDOWN_FLAG_ABORT_RECEIVE,
-                                      stream.kind == WebTransportUnidirectionalStream
-                                          ? WebTransportStreamError
-                                          : H3NoError);
+                                      H3NoError);
             return;
         }
     }
@@ -93,9 +105,11 @@ void Server::Impl::Connection::Process(Stream &stream)
             break;
         if (stream.kind == RequestStream && !stream.headers_seen && type == WebTransportStreamFrame)
         {
-            stream.finished = true;
-            owner.api->StreamShutdown(stream.handle, QUIC_STREAM_SHUTDOWN_FLAG_ABORT,
-                                      WebTransportStreamError);
+            uint64_t session_id;
+            offset = consumed;
+            if (ParseStreamHeader(stream.input.data(), stream.input.size(), offset, type,
+                                  session_id))
+                AcceptStream(stream, session_id, offset);
             return;
         }
         if (!ReadVarInt(stream.input.data(), stream.input.size(), offset, length))
@@ -123,13 +137,13 @@ void Server::Impl::Connection::Process(Stream &stream)
                     return;
                 }
                 settings_received = true;
-                for (auto &entry : streams)
+                for (auto &other : StreamSnapshot())
                 {
-                    if (entry.second->kind != RequestStream)
+                    if (other->kind != RequestStream)
                         continue;
-                    TryOpen(*entry.second);
-                    if (!entry.second->pending_connect && !entry.second->finished)
-                        Process(*entry.second);
+                    TryOpen(*other);
+                    if (!other->pending_connect && !other->finished)
+                        Process(*other);
                 }
             }
             else if (type == SettingsFrame || type == DataFrame || type == HeadersFrame ||

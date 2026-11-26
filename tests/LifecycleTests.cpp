@@ -23,6 +23,16 @@ int main()
     server.Stop();
     CHECK(server.GetStatistics().connections_accepted == 0);
     CHECK(server.GetStatistics().datagrams_sent == 0);
+    {
+        const auto statistics = server.GetStatistics();
+        CHECK(statistics.streams_opened == 0 && statistics.streams_accepted == 0);
+        CHECK(statistics.streams_rejected == 0 && statistics.streams_closed == 0);
+        CHECK(statistics.active_streams == 0 && statistics.stream_queued_bytes == 0);
+        const libwt::ServerConfig defaults;
+        CHECK(defaults.max_incoming_bidirectional_streams == 16);
+        CHECK(defaults.max_incoming_unidirectional_streams == 16);
+        CHECK(defaults.stream_send_queue_bytes == 256 * 1024);
+    }
     libwt::ServerConfig config;
     config.certificate_file = "missing";
     config.private_key_file = "missing";

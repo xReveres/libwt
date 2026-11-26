@@ -1,15 +1,16 @@
 # libwt
 
-A C++17 WebTransport datagram server library for Linux, built on MsQuic, with
+A C++17 WebTransport server library for Linux, built on MsQuic, with
 optional Node.js bindings and TypeScript declarations.
 
 libwt accepts WebTransport sessions over QUIC/HTTP/3 and exchanges unreliable
-datagrams with clients. Applications supply TLS credentials and admission rules,
+datagrams and reliable streams with clients. Applications supply TLS credentials and admission rules,
 then handle each accepted session through the C++ callback API or Node.js events.
 
 ## Features
 
 - Datagram send and receive with copied outgoing payloads and explicit rejection reasons.
+- Bidirectional streams (client- or server-opened) and unidirectional streams (server-opened send-only, client-opened receive-only) on the same session, with bounded per-stream send queues, flow-controlled receive, and per-stream statistics.
 - Request metadata and admission checks before a session is exposed to the application.
 - One accepted WebTransport session per QUIC connection.
 - TLS certificate rotation for new connections while existing sessions remain open.
@@ -18,8 +19,9 @@ then handle each accepted session through the C++ callback API or Node.js events
 - CMake integration through `libwt::wt`, including installation and package discovery.
 - Native, Node.js, and browser examples; protocol and interoperability tests.
 
-The implementation is **datagram-only and server-only**. It does not expose
-WebTransport streams or provide a general HTTP/3 web server. Linux is the only
+The implementation is **server-only** and does not provide a general HTTP/3 web
+server. Streams are byte streams without message boundaries; applications frame
+messages themselves (see the [C++ API guide](docs/api.md#streams)). Linux is the only
 platform accepted by the build. The protocol implementation includes draft-02
 and draft-07 WebTransport negotiation; see [architecture and limits](docs/architecture.md).
 
@@ -88,9 +90,9 @@ process.on('SIGINT', () => server.stop());
 process.on('SIGTERM', () => server.stop());
 ```
 
-See [Node.js API](docs/node.md) for configuration and events, and
+See [Node.js API](docs/node.md) for configuration, events, and streams, and
 [running the examples](docs/building.md#running-the-examples) for local certificates
-and the browser client. A successful send means queued, not delivered.
+and the browser example. A successful send means queued, not delivered.
 
 ## Documentation
 
@@ -98,10 +100,10 @@ and the browser client. A successful send means queued, not delivered.
 | ------------------------------------------ | ------------------------------------------------------- |
 | [Build and installation](docs/building.md) | Requirements, CMake options, consumers, examples        |
 | [Architecture](docs/architecture.md)       | Directory map, components, ownership, protocol limits   |
-| [C++ API](docs/api.md)                     | Configuration, sessions, callbacks, statistics          |
+| [C++ API](docs/api.md)                     | Configuration, sessions, streams, callbacks, statistics |
 | [Node.js API](docs/node.md)                | JavaScript/TypeScript API, queues, environment variable |
 | [Development](docs/development.md)         | Test suites, formatting, contribution workflow          |
-| [Troubleshooting](docs/troubleshooting.md) | Build, TLS, admission, datagrams, shutdown              |
+| [Troubleshooting](docs/troubleshooting.md) | Build, TLS, admission, datagrams, streams, shutdown     |
 
 ## Roadmap
 
@@ -111,7 +113,7 @@ These are follow-up areas visible in the current repository, not promised releas
 - Define a distributable Node.js package and native binary installation layout; the current package is private and loads an addon from the build tree.
 - Establish compatibility coverage beyond the pinned MsQuic dependency and current Linux CI environment.
 
-WebTransport streams, multiple sessions on one connection, and other operating
+Multiple sessions on one connection, and other operating
 systems would require implementation work and are outside the current API.
 
 ## Contributing

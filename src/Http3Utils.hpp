@@ -10,12 +10,11 @@ namespace libwt::detail
 using Bytes = std::vector<uint8_t>;
 constexpr size_t MaxBufferedBytes = 32768;
 constexpr size_t MaxHeadersBytes = 16384;
-constexpr size_t MaxStreamsPerConnection = 32;
+constexpr size_t MaxStreamsPerConnection = 32; // Slack beyond the configured stream limits.
 constexpr unsigned MaxPendingSends = 64;
 constexpr size_t MaxDatagramPayloadBytes = 65535;
 constexpr uint64_t ConnectionFlowControlWindowBytes = 256 * 1024;
 constexpr uint32_t StreamReceiveWindowBytes = 32768;
-constexpr uint16_t QuicStreamLimit = 8;
 constexpr uint64_t ControlStream = 0;
 constexpr uint64_t QpackEncoderStream = 2;
 constexpr uint64_t QpackDecoderStream = 3;
@@ -62,12 +61,23 @@ constexpr uint64_t QpackDecompressionFailed = 0x200;
 constexpr uint64_t QpackEncoderStreamError = 0x201;
 constexpr uint64_t QpackDecoderStreamError = 0x202;
 constexpr uint64_t WebTransportStreamError = 0x170d7b68;
+constexpr uint64_t WebTransportSessionGone = WebTransportStreamError;
+constexpr uint64_t WebTransportApplicationErrorFirst = 0x52e4a40fa8db;
+constexpr uint64_t WebTransportApplicationErrorLast = 0x52e5ac983162;
 
 bool ReadVarInt(const uint8_t *data, size_t size, size_t &offset, uint64_t &value);
 void WriteVarInt(Bytes &out, uint64_t value);
 Bytes Frame(uint64_t type, const Bytes &payload);
 Bytes Settings();
 Bytes Response(unsigned status);
+// WebTransport stream preamble: signal 0x41 (bidirectional) or stream type 0x54
+// (unidirectional) followed by the session ID; identical in draft-02 and draft-07.
+Bytes StreamHeader(bool bidirectional, uint64_t session_id);
+// False while incomplete; on success offset is past the header.
+bool ParseStreamHeader(const uint8_t *data, size_t size, size_t &offset, uint64_t &type,
+                       uint64_t &session_id);
+uint64_t WebTransportErrorToHttp3(uint32_t code);
+bool Http3ToWebTransportError(uint64_t code, uint32_t &result);
 
 struct PeerSettings
 {

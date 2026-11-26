@@ -2,8 +2,8 @@
 
 Public headers are [`Server.hpp`](../include/libwt/Server.hpp) and
 [`Statistics.hpp`](../include/libwt/Statistics.hpp), in namespace `libwt`.
-Link against `libwt::wt`. `Server` and `Session` are noncopyable; applications receive
-sessions as `SessionPtr`, an alias for `std::shared_ptr<Session>`.
+Link against `libwt::wt`. `Server`, `Session`, and `Stream` are noncopyable; applications receive
+sessions as `SessionPtr` and streams as `StreamPtr`, aliases for `std::shared_ptr`.
 
 ## Minimal echo server
 
@@ -57,19 +57,25 @@ in `on_request` when your application needs stricter admission.
 are supplied through this object; the native library reads no application-specific
 environment variables or configuration files.
 
-| Field                  | Default       | Meaning                                                                           |
-| ---------------------- | ------------- | --------------------------------------------------------------------------------- |
-| `bind_address`         | `"127.0.0.1"` | Numeric IP address used by the listener                                           |
-| `port`                 | `4433`        | UDP port (`uint16_t`)                                                             |
-| `certificate_file`     | Empty         | PEM certificate file, required to start                                           |
-| `private_key_file`     | Empty         | PEM private key file, required to start                                           |
-| `idle_timeout_ms`      | `30000`       | Passed to MsQuic as the connection idle timeout                                   |
-| `handshake_timeout_ms` | `5000`        | Passed to MsQuic as the handshake idle timeout                                    |
-| `max_connections`      | `1024`        | Maximum tracked connections; must be positive                                     |
-| `on_request`           | Unset         | `bool(const Request&)`; unset or false rejects CONNECT with 403                   |
-| `on_session`           | Unset         | `void(const SessionPtr&)`; called after HTTP 200 is queued and sending is enabled |
-| `on_close`             | Unset         | `void(const SessionPtr&)`; called when a published session ends                   |
-| `on_log`               | Unset         | `void(const LogRecord&)`; warnings and errors                                     |
+| Field                                 | Default       | Meaning                                                                           |
+| ------------------------------------- | ------------- | --------------------------------------------------------------------------------- |
+| `bind_address`                        | `"127.0.0.1"` | Numeric IP address used by the listener                                           |
+| `port`                                | `4433`        | UDP port (`uint16_t`)                                                             |
+| `certificate_file`                    | Empty         | PEM certificate file, required to start                                           |
+| `private_key_file`                    | Empty         | PEM private key file, required to start                                           |
+| `idle_timeout_ms`                     | `30000`       | Passed to MsQuic as the connection idle timeout                                   |
+| `handshake_timeout_ms`                | `5000`        | Passed to MsQuic as the handshake idle timeout                                    |
+| `max_connections`                     | `1024`        | Maximum tracked connections; must be positive                                     |
+| `max_incoming_bidirectional_streams`  | `16`          | Concurrent client-opened bidirectional streams per session; `0` disables          |
+| `max_incoming_unidirectional_streams` | `16`          | Concurrent client-opened unidirectional streams per session; `0` disables         |
+| `stream_send_queue_bytes`             | `256 KiB`     | Per-stream bound on bytes accepted by `Send` and not yet completed by MsQuic      |
+| `on_request`                          | Unset         | `bool(const Request&)`; unset or false rejects CONNECT with 403                   |
+| `on_session`                          | Unset         | `void(const SessionPtr&)`; called after HTTP 200 is queued and sending is enabled |
+| `on_close`                            | Unset         | `void(const SessionPtr&)`; called when a published session ends                   |
+| `on_log`                              | Unset         | `void(const LogRecord&)`; warnings and errors                                     |
+
+The advertised QUIC stream limits derive from the two `max_incoming_*` fields, so clients
+wait for a free slot; a stream that still exceeds the limit is reset with `H3_REQUEST_REJECTED`.
 
 `Request` contains `authority`, `path`, `origin`, `peer_address`, and `peer_port`.
 An absent Origin header produces an empty `origin`. These are decoded request
@@ -96,16 +102,19 @@ session ID sequence; successful rotation also updates the paths used on restart.
 
 ## Session operations
 
-| Method                                                          | Behavior                                                                          |
-| --------------------------------------------------------------- | --------------------------------------------------------------------------------- |
-| `bool SendDatagram(const void *data, size_t size)`              | Convenience wrapper: true only for `Accepted`.                                    |
-| `DatagramResult TrySendDatagram(const void *data, size_t size)` | Copies and queues a payload or returns an immediate rejection reason.             |
-| `void Close()`                                                  | Initiates shutdown of this session's QUIC connection; completion is asynchronous. |
-| `uint64_t Id() const`                                           | Session identifier assigned by its server; distinct from the QUIC stream ID.      |
-| `const Request &GetRequest() const`                             | Immutable metadata valid while the session object remains alive.                  |
-| `void SetDatagramHandler(DatagramHandler handler)`              | Replaces the receive handler; an empty handler disables application delivery.     |
-| `SessionStatistics GetStatistics() const`                       | Session counters retained after close.                                            |
-| `TransportStatistics GetTransportStatistics() const`            | Live transport sample, or `available=false` when unavailable.                     |
+| Method                                                          | Behavior                                                                                |
+| --------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| `bool SendDatagram(const void *data, size_t size)`              | Convenience wrapper: true only for `Accepted`.                                          |
+| `DatagramResult TrySendDatagram(const void *data, size_t size)` | Copies and queues a payload or returns an immediate rejection reason.                   |
+| `void Close()`                                                  | Initiates shutdown of this session's QUIC connection; completion is asynchronous.       |
+| `uint64_t Id() const`                                           | Session identifier assigned by its server; distinct from the QUIC stream ID.            |
+| `const Request &GetRequest() const`                             | Immutable metadata valid while the session object remains alive.                        |
+| `void SetDatagramHandler(DatagramHandler handler)`              | Replaces the receive handler; an empty handler disables application delivery.           |
+| `void SetStreamHandler(StreamHandler handler)`                  | Receives client-opened streams; without one they are rejected. See [streams](#streams). |
+| `StreamPtr OpenBidirectionalStream()`                           | Opens a server stream; `nullptr` if the session is closed.                              |
+| `StreamPtr OpenUnidirectionalStream()`                          | Opens a send-only server stream; `nullptr` if the session is closed.                    |
+| `SessionStatistics GetStatistics() const`                       | Session counters retained after close.                                                  |
+| `TransportStatistics GetTransportStatistics() const`            | Live transport sample, or `available=false` when unavailable.                           |
 
 `DatagramHandler` is `void(Session&, const uint8_t*, size_t)`. Receive memory is
 borrowed for that invocation only; copy it if another thread or later operation
@@ -129,6 +138,107 @@ remain accessible, normal sends return `State`, transport samples are unavailabl
 and `Close()` is harmless. Dropping an application handle does not itself close a
 session because the active connection retains it.
 
+## Streams
+
+Sessions carry bidirectional and unidirectional streams alongside datagrams, using
+the HTTP/3 framing of draft-ietf-webtrans-http3 (the same for draft-02 and draft-07).
+Server-opened streams are bidirectional or send-only; client-opened ones are
+bidirectional or receive-only. Install a stream handler in `on_session` so no stream
+is missed; without one, incoming streams are rejected and counted in `streams_rejected`.
+
+```cpp
+config.on_session = [](const libwt::SessionPtr &session) {
+    session->SetStreamHandler([](libwt::Session &, const libwt::StreamPtr &stream) {
+        stream->SetEventHandler([](libwt::Stream &, const libwt::StreamEvent &event) {
+            // Finished, Reset, StopSending, Drained, then Closed (final).
+        });
+        stream->SetDataHandler([](libwt::Stream &active, const uint8_t *data, size_t size) {
+            active.Send(data, size); // Echo; a bidirectional stream.
+        });
+    });
+};
+```
+
+| Method                                            | Behavior                                                                       |
+| ------------------------------------------------- | ------------------------------------------------------------------------------ |
+| `uint64_t Id() const`                             | QUIC stream ID; `UINT64_MAX` for a server-opened stream until MsQuic starts it |
+| `uint64_t SessionId() const`                      | ID of the owning session                                                       |
+| `bool IsBidirectional() const`, `IsLocal() const` | Stream direction; whether the server opened it                                 |
+| `StreamSendResult Send(data, size, fin = false)`  | Copies and queues data; `fin` finishes the send side afterwards                |
+| `StreamSendResult Finish()`                       | Finishes the send side (FIN)                                                   |
+| `void Reset(uint32_t code = 0)`                   | Abruptly ends the send side (RESET_STREAM)                                     |
+| `void StopSending(uint32_t code = 0)`             | Asks the peer to stop sending (STOP_SENDING)                                   |
+| `void SetDataHandler(DataHandler handler)`        | `void(Stream&, const uint8_t*, size_t)`; a null handler pauses receiving       |
+| `void SetEventHandler(EventHandler handler)`      | `void(Stream&, const StreamEvent&)`                                            |
+| `StreamStatistics GetStatistics() const`          | Per-stream counters                                                            |
+
+**Byte streams.** A stream has no message boundaries and chunk boundaries are arbitrary:
+one `Send` can arrive as many chunks and many sends as one. Frame messages yourself,
+for example with a length prefix:
+
+```cpp
+void SendMessage(libwt::Stream &stream, const std::string &payload)
+{
+    std::string frame(4, '\0');
+    for (int i = 0; i < 4; ++i)
+        frame[i] = static_cast<char>(payload.size() >> (24 - 8 * i)); // Big-endian length.
+    frame += payload;
+    stream.Send(frame.data(), frame.size()); // One call keeps the frame contiguous.
+}
+
+// In the data handler: append, then pop every complete message.
+buffer.append(reinterpret_cast<const char *>(data), size);
+while (buffer.size() >= 4)
+{
+    const auto b = reinterpret_cast<const uint8_t *>(buffer.data());
+    const size_t length = (size_t{b[0]} << 24) | (size_t{b[1]} << 16) | (size_t{b[2]} << 8) | b[3];
+    if (buffer.size() < 4 + length)
+        break;
+    handle(buffer.substr(4, length));
+    buffer.erase(0, 4 + length);
+}
+```
+
+Validate `length` against an application limit before buffering.
+
+**Send results.** `StreamSendResult` is an alias of `DatagramResult` with stream meanings:
+`Accepted` (queued, not acknowledged), `Size` (larger than the whole send queue),
+`Queue` (exceeds the remaining queue space now), `State` (stream or session closed,
+finished, reset, receive-only, or stopped by the peer), `Error` (invalid pointer or
+transport/allocation failure).
+
+**Backpressure.** The send queue holds bytes accepted by `Send` and not yet completed by
+MsQuic, bounded by `stream_send_queue_bytes`. After a `Queue` rejection the `Drained`
+event fires once, when the queue falls to half the limit; retry then. MsQuic stream flow
+control applies underneath. Receiving is also flow controlled: with a null data handler
+(or none set) the peer is held back, and setting a handler resumes delivery.
+
+**Events.** `StreamEvent::type` is one of:
+
+| `StreamEventType` | Meaning                                                       |
+| ----------------- | ------------------------------------------------------------- |
+| `Drained`         | Send queue fell to half its limit after a `Queue` rejection   |
+| `Finished`        | Peer sent FIN; all earlier bytes were delivered               |
+| `Reset`           | Peer reset its send side; no more data arrives                |
+| `StopSending`     | Peer sent STOP_SENDING; the library reset the local send side |
+| `Closed`          | Final event; handlers are released afterwards                 |
+
+Events before an event handler is set are not replayed, so set it inside the stream
+handler (or right after opening). A server-opened stream rejected by the peer's stream
+limit is reported later as `Closed` without data.
+
+**Error codes.** Application codes are `uint32_t` WebTransport codes, mapped to HTTP/3
+codes `0x52e4a40fa8db + n + n/0x1e`. `StreamEvent::error_code` is set for `Reset` and
+`StopSending` when the peer's code maps, and empty otherwise.
+
+**Lifecycle.** Session end (`Close()`, a CLOSE capsule, connection loss, or `Server::Stop()`)
+resets every stream with `WEBTRANSPORT_SESSION_GONE` (`0x170d7b68`) and delivers each
+stream's `Closed` event before the session's `on_close`. Stream handles are shared and
+the library holds each stream until `Closed`, so dropping a handle early is safe and does
+not close the stream. After `Closed`, operations return `State`, and handlers are
+released, which breaks capture cycles. Rejected incoming streams (no handler, over the limit) and streams for an unknown
+session are reset with `H3_REQUEST_REJECTED` and `WEBTRANSPORT_SESSION_GONE`.
+
 ## Callbacks and threading
 
 - Serialize `Start()`, `Stop()`, destruction, and certificate rotation in the application.
@@ -140,13 +250,16 @@ session because the active connection retains it.
   to complete. Signal an application thread to stop instead.
 - Callback state must outlive `Stop()` or the server destructor. Declare captured
   state before the server, or explicitly stop before destroying that state.
+- Datagram and stream operations are thread-safe and nonblocking. Stream handlers run on
+  MsQuic threads, serialized per connection, and must not block; stream data is borrowed
+  for the callback only.
 - Datagram sends are thread-safe and nonblocking. Avoid lengthy work in receive callbacks.
 - Replacing a handler does not cancel an invocation already in progress.
 - Avoid capturing the same owning `SessionPtr` in its own datagram handler; use the
   provided `Session&` or a weak pointer when ownership is unnecessary.
 
 Exceptions from `on_request` reject admission. Exceptions from `on_session` or a
-datagram handler cause connection shutdown. Exceptions from `on_close` and `on_log`
+datagram, stream, or stream data/event handler cause connection shutdown. Exceptions from `on_close` and `on_log`
 are contained. Callback failures increment the relevant error counters; a failing
 logger is not recursively logged.
 
@@ -189,6 +302,24 @@ Totals are monotonic for the server object's lifetime or the individual session.
 Only `active_*` fields are gauges. Pending send outcomes may update session totals
 after its close callback. An acknowledgment describes transport receipt, not
 application processing. Application byte counters exclude HTTP/3 and QUIC overhead.
+
+### Stream counters
+
+`ServerStatistics` and `SessionStatistics` also contain the fields below; they
+aggregate every stream of the server or session.
+
+| Fields                                                                                                        | Meaning                                                                 |
+| ------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| `streams_opened`, `streams_accepted`, `streams_rejected`, `streams_closed`                                    | Server-opened, client-opened delivered to the handler, rejected, closed |
+| `active_streams`                                                                                              | Gauge of open streams                                                   |
+| `stream_bytes_received`, `stream_chunks_received`                                                             | Received payload bytes and data-handler chunks                          |
+| `stream_bytes_sent`, `stream_sends`                                                                           | Bytes and `Send` calls accepted                                         |
+| `stream_send_rejected_size`, `stream_send_rejected_queue`, `stream_send_rejected_state`, `stream_send_errors` | Immediate send outcomes                                                 |
+| `stream_queued_bytes`                                                                                         | Gauge: accepted, not yet completed by MsQuic                            |
+
+`StreamStatistics` (from `Stream::GetStatistics()`) holds the per-stream equivalents
+without the `stream_` prefix (`bytes_received`, `chunks_received`, `bytes_sent`, `sends`,
+`send_rejected_*`, `send_errors`, `queued_bytes`) plus `callback_errors`.
 
 ### Live transport sample
 

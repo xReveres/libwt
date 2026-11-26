@@ -2,14 +2,17 @@
 
 libwt is a C++17 library, shared by default and optionally static (`wt`, exported as `libwt::wt`). MsQuic owns QUIC,
 TLS, UDP transport, and transport worker threads. libwt implements the HTTP/3
-control and request handling needed to establish a WebTransport datagram session.
+control and request handling needed to establish a WebTransport session carrying datagrams and streams.
 
 ```mermaid
 flowchart LR
     Client[WebTransport client] <-->|QUIC / TLS / UDP| MsQuic
     MsQuic <--> Protocol[HTTP/3 and QPACK handling]
     Protocol <--> Session[libwt Session]
+    Session <--> Streams[libwt Streams]
     Session <--> CPP[C++ callbacks]
+    Streams <--> CPP
+    Streams <--> Bridge
     Session <--> Bridge[Node native event queue]
     Bridge -->|poll every 5 ms| JS[JavaScript EventEmitter]
 ```
@@ -20,7 +23,7 @@ flowchart LR
 include/libwt/       Public C++ headers: server, session, configuration, statistics
 src/                Native implementation and internal protocol helpers
 bindings/node/      Node-API addon, CommonJS wrapper, declarations, unit tests
-examples/           Native and Node echo servers and a browser datagram client
+examples/           Native and Node echo servers and a browser client
 tests/              Native tests, Python clients, Node fixtures, CMake consumers
 cmake/              Installed CMake package configuration template
 third_party/        Vendored ls-qpack and xxHash sources and attribution
@@ -37,11 +40,12 @@ from the local package in `bindings/node/`.
 
 | Component                      | Responsibility                                                                |
 | ------------------------------ | ----------------------------------------------------------------------------- |
-| `include/libwt/Server.hpp`     | Public `Server`, `Session`, admission and logging callbacks                   |
-| `include/libwt/Statistics.hpp` | Public server, session, and transport snapshots                               |
+| `include/libwt/Server.hpp`     | Public `Server`, `Session`, `Stream`, admission and logging callbacks         |
+| `include/libwt/Statistics.hpp` | Public server, session, stream, and transport snapshots                       |
 | `src/Server.cpp`               | Listener lifecycle, connection admission, TLS configuration and rotation      |
 | `src/ServerImpl.hpp`           | Internal connection, stream, session, and send-buffer state                   |
 | `src/Connection.cpp`           | MsQuic callbacks, session publication, datagrams, shutdown, transport samples |
+| `src/Stream.cpp`               | WebTransport streams: signal parsing, send queue, flow control, lifecycle     |
 | `src/Http3Protocol.cpp`        | Incremental stream/frame parsing, SETTINGS, CONNECT, close capsules           |
 | `src/Http3Utils.*`             | QUIC variable integers, frame construction, settings, fixed limits            |
 | `src/QpackUtils.cpp`           | Bounded CONNECT header decoding and validation through ls-qpack               |
@@ -64,7 +68,8 @@ Applications do not need to include their headers.
 5. The server creates session state and queues HTTP 200 before publishing the session.
    If the response cannot be queued, no session or close callback is published.
 6. Datagram payloads are associated with the CONNECT stream using the HTTP/3 quarter-stream ID.
-7. Closing a session through the public API shuts down its QUIC connection. A peer
+7. Streams are associated with the session by its CONNECT stream ID (see [streams](#streams)).
+8. Closing a session through the public API shuts down its QUIC connection. A peer
    close capsule or request-stream closure also ends the session.
 
 The server owns active connections, and each connection owns its active session.
@@ -76,6 +81,28 @@ Native callbacks run on transport threads. Callbacks for different connections m
 run concurrently. `Stop()` stops admission, shuts down connections, waits for
 callbacks, and releases MsQuic resources. See [callback rules](api.md#callbacks-and-threading).
 
+## Streams
+
+Streams follow draft-ietf-webtrans-http3 framing, identical for draft-02 and
+draft-07. A client bidirectional stream begins with the WEBTRANSPORT_STREAM signal
+`0x41` and a session ID; a unidirectional stream begins with stream type `0x54` and
+a session ID. The ID is the CONNECT stream ID, so it selects the session. Server-opened
+streams write the same prefix before application data. Streams are byte streams with
+no message boundaries.
+
+- The QUIC stream limit holds clients at `max_incoming_*` concurrent streams; any stream
+  beyond it, or arriving with no stream handler set, is reset with `H3_REQUEST_REJECTED`
+  (`0x10b`); streams for an unknown or closed session with `WEBTRANSPORT_SESSION_GONE`
+  (`0x170d7b68`).
+- Each stream has a send queue bounded by `stream_send_queue_bytes`; MsQuic stream
+  flow control applies underneath. A stream without a data handler stops receiving
+  and the peer is held back by flow control.
+- Application error codes map to HTTP/3 codes `0x52e4a40fa8db + n + n/0x1e`.
+- Ending a session resets every stream with `WEBTRANSPORT_SESSION_GONE` and delivers
+  each stream's `Closed` event before the session's `on_close`.
+
+See the [C++ API](api.md#streams) for semantics.
+
 ## Protocol scope and limits
 
 - ALPN is `h3`; CONNECT requires `:method=CONNECT`, `:protocol=webtransport`,
@@ -85,25 +112,27 @@ callbacks, and releases MsQuic resources. See [callback rules](api.md#callbacks-
   of support for every WebTransport protocol revision.
 - Only one session can be accepted during a connection's lifetime. A further
   CONNECT is reset, including after the first accepted session has ended.
-- Application streams, server push, and ordinary HTTP request serving are unsupported.
+- Server push and ordinary HTTP request serving are unsupported.
 - QPACK dynamic table capacity and blocked-stream count are zero. Headers use the
   static table or literals; dynamic-table instructions are restricted accordingly.
 - Connection migration and TLS session resumption are disabled in the MsQuic configuration.
 - CLOSE capsules end sessions. Unknown capsules and draft flow-control capsules are ignored;
   a DRAIN capsule must have an empty payload.
 
-The following constants are internal implementation limits, not configuration options:
+The following constants are internal implementation limits, not configuration options.
+Tracked peer streams cannot exceed the advertised QUIC limits, which derive from
+`max_incoming_bidirectional_streams` + 1 (CONNECT stream) and
+`max_incoming_unidirectional_streams` + 3 (HTTP/3 control and QPACK streams):
 
-| Limit                                                  | Value                   |
-| ------------------------------------------------------ | ----------------------- |
-| Buffered stream input or capsule data                  | 32,768 bytes per buffer |
-| Parsed HTTP/3 frame payload / decoded header budget    | 16,384 bytes            |
-| Tracked streams per connection                         | 32                      |
-| Advertised peer bidirectional / unidirectional streams | 8 each                  |
-| Pending sends per connection, including control sends  | 64                      |
-| Application datagram absolute size ceiling             | 65,535 bytes            |
-| Connection flow-control window                         | 256 KiB                 |
-| Default stream receive window                          | 32 KiB                  |
+| Limit                                                  | Value                      |
+| ------------------------------------------------------ | -------------------------- |
+| Buffered stream input or capsule data                  | 32,768 bytes per buffer    |
+| Parsed HTTP/3 frame payload / decoded header budget    | 16,384 bytes               |
+| Advertised peer bidirectional / unidirectional streams | `max_incoming_*` + 1 / + 3 |
+| Pending sends per connection, including control sends  | 64                         |
+| Application datagram absolute size ceiling             | 65,535 bytes               |
+| Connection flow-control window                         | 256 KiB                    |
+| Default stream receive window                          | 32 KiB                     |
 
 The negotiated datagram limit and path MTU usually impose a much smaller payload
 limit than the absolute ceiling. The HTTP/3 identifier also consumes space.

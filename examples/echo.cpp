@@ -53,6 +53,27 @@ int main(int argc, char **argv)
                 std::cout << "DATAGRAM " << size << " queued=" << active.SendDatagram(data, size)
                           << std::endl;
             });
+        // Streams are byte streams: echo bytes as they arrive and mirror FIN. A client
+        // unidirectional stream is echoed on a new server-opened unidirectional stream.
+        session->SetStreamHandler(
+            [](libwt::Session &active, const libwt::StreamPtr &stream)
+            {
+                auto out = stream->IsBidirectional() ? stream : active.OpenUnidirectionalStream();
+                if (!out)
+                    return stream->StopSending(1);
+                std::cout << "STREAM " << stream->Id()
+                          << (stream->IsBidirectional() ? " bidi" : " uni") << std::endl;
+                stream->SetDataHandler([out](libwt::Stream &, const uint8_t *data, size_t size)
+                                       { out->Send(data, size); });
+                stream->SetEventHandler(
+                    [out](libwt::Stream &, const libwt::StreamEvent &event)
+                    {
+                        if (event.type == libwt::StreamEventType::Finished)
+                            out->Finish();
+                        else if (event.type == libwt::StreamEventType::Reset)
+                            out->Reset(event.error_code.value_or(0));
+                    });
+            });
     };
     config.on_close = [](const auto &) { std::cout << "CLOSED\n" << std::flush; };
     libwt::Server server(config);
@@ -87,11 +108,14 @@ int main(int argc, char **argv)
               << " rejected=" << statistics.sessions_rejected
               << " active_sessions=" << statistics.active_sessions
               << " active_connections=" << statistics.active_connections
-              << " oversize=" << statistics.send_rejected_size << '\n';
+              << " oversize=" << statistics.send_rejected_size
+              << " streams=" << statistics.streams_accepted
+              << " stream_bytes=" << statistics.stream_bytes_received
+              << " active_streams=" << statistics.active_streams << '\n';
     if (!sampled || !statistics.datagrams_received || !statistics.datagrams_sent ||
         !statistics.sessions_accepted || !statistics.sessions_rejected ||
         statistics.active_sessions || statistics.active_connections ||
-        !statistics.send_rejected_size ||
+        !statistics.send_rejected_size || statistics.active_streams ||
         statistics.sessions_accepted != statistics.sessions_closed ||
         statistics.connections_accepted != statistics.connections_closed)
         return 4;

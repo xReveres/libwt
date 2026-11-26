@@ -49,6 +49,9 @@ and key paths even though the TypeScript properties are optional for constructio
 | `handshakeTimeoutMs`                | `5000`        | Handshake idle timeout                                                    |
 | `maxConnections`                    | `1024`        | Integer from 1 to 65536                                                   |
 | `maxPendingDatagrams`               | `1024`        | Global native-to-JavaScript datagram queue limit, integer from 1 to 65536 |
+| `maxIncomingBidirectionalStreams`   | `16`          | Concurrent client-opened bidirectional streams per session, 0 to 65535    |
+| `maxIncomingUnidirectionalStreams`  | `16`          | Concurrent client-opened unidirectional streams per session, 0 to 65535   |
+| `streamSendQueueBytes`              | `262144`      | Per-stream bound on accepted-but-unsent bytes, 1 to 4294967295            |
 | `path`                              | `'/echo'`     | Exact request path match                                                  |
 | `origin`                            | Empty string  | Exact Origin match; empty disables this filter                            |
 | `authority`                         | Empty string  | Exact authority match; empty disables this filter                         |
@@ -113,9 +116,42 @@ the [C++ send outcomes](api.md#session-operations). Invalid arguments throw.
 `'accepted'` does not confirm delivery. `maxPendingDatagrams` controls incoming
 bridge events, not this outgoing queue.
 
-Session events are `'datagram'` with a copied `Buffer`, and `'close'` with no arguments.
+Streams are opened with `openBidirectionalStream(): Stream | null` and
+`openUnidirectionalStream(): Stream | null` (`null` when the session is closed or MsQuic
+refuses). Session events are `'datagram'` with a copied `Buffer`, `'stream'` with a
+`Stream` for each client-opened stream, and `'close'` with no arguments.
 Retained sessions keep their metadata and counters after shutdown. Sends after
 close normally return `'state'`; transport samples report `available: false`.
+
+## Stream
+
+Instances come from `session.on('stream')` or the open methods. `Stream` extends
+`EventEmitter`; semantics follow the [C++ `Stream`](api.md). A stream is an ordered,
+reliable byte stream with no message boundaries: chunk boundaries of `'data'` are arbitrary.
+
+| Member                                           | Meaning                                                                                                                                                                        |
+| ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `id: bigint \| null`                             | QUIC stream id; `null` until MsQuic starts a server-opened stream, then refreshed on access                                                                                    |
+| `sessionId: bigint`                              | Owning session's `id`                                                                                                                                                          |
+| `bidirectional`, `local: boolean`                | `local` is true for server-opened streams                                                                                                                                      |
+| `send(data: Buffer, { fin }?): StreamSendResult` | Copies and queues bytes; `fin: true` finishes the send side. `'accepted'`, `'size'` (larger than `streamSendQueueBytes`), `'queue'` (wait for `'drain'`), `'state'`, `'error'` |
+| `finish(): StreamSendResult`                     | Sends FIN                                                                                                                                                                      |
+| `reset(code = 0): void`                          | Aborts the send side (RESET_STREAM) with an unsigned 32-bit WebTransport code                                                                                                  |
+| `stopSending(code = 0): void`                    | Asks the peer to stop sending (STOP_SENDING)                                                                                                                                   |
+| `getStatistics(): StreamStatistics`              | Native per-stream counters (`bigint`)                                                                                                                                          |
+
+Events: `'data'` (`Buffer`), `'drain'` (send queue fell to half its limit after a
+`'queue'` rejection; repeated notifications before delivery are coalesced), `'finish'`
+(peer FIN, after all its data), `'reset'` and `'stopSending'` (peer code, or `undefined`
+when it does not map to a WebTransport code), and `'close'` (final event). Listeners for
+an incoming stream should be attached synchronously inside the `'stream'` listener;
+native handlers are installed before the stream is published, so nothing is lost
+before then. Session `'close'` is followed by `'close'` on its remaining streams.
+`getStatistics()` and sends remain callable after close (sends return `'state'`).
+
+Server and session statistics gain the `streams_*`, `active_streams` and `stream_*`
+fields documented under [statistics](api.md#statistics); they are snake_case `bigint`s
+like the rest.
 
 All statistics integer fields, including transport fields, are JavaScript `bigint`.
 Only `available` is boolean. See [statistics semantics](api.md#statistics) for units
@@ -138,6 +174,18 @@ delays delivery and can exhaust bridge capacity.
 - Queued datagrams across all sessions are bounded by `maxPendingDatagrams`.
   Overflow drops new incoming bridge events and increments server and session
   `bridge_dropped_datagrams`. Native receive totals still count those datagrams.
+- Stream data is never dropped. Each received chunk is copied into the queue. When a
+  stream has more than 256 KiB queued, the native data handler is removed (receive is
+  paused and QUIC flow control holds the peer; MsQuic re-delivers the data later). The
+  next poll that leaves at most 64 KiB queued for it reinstalls the handler. Bytes
+  already delivered to the bridge are still queued, so the bound is soft by up to one
+  MsQuic receive. Pausing lasts at most until the next poll, so a stalled event loop
+  stalls senders rather than losing data or growing memory without bound (per stream).
+- Stream lifecycle events (`'drain'`, `'finish'`, `'reset'`, `'stopSending'`, `'close'`,
+  and incoming-stream notifications) are never dropped and are not counted against the
+  lifecycle capacity: they are few per stream and streams are bounded per session by
+  `maxIncoming*Streams`. A client stream arriving for a session that is not exposed to
+  JavaScript is reset by the bridge. `'drain'` notifications are coalesced.
 - Logs have a separate limit of 256 queued records; overflow increments
   `bridge_dropped_logs`.
 - Lifecycle capacity is `2 * maxConnections + 64`. Each published session reserves

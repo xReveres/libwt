@@ -1,4 +1,4 @@
-"""Local QUIC/HTTP3 interoperability, rotation and Chromium datagram smoke tests.
+"""Local QUIC/HTTP3 interoperability, rotation and Chromium datagram/stream smoke tests.
 
 Test-only dependencies: aioquic, cryptography, playwright. No public CA/network.
 """
@@ -19,7 +19,7 @@ from datetime import datetime, timedelta, timezone
 
 from aioquic.asyncio import connect, QuicConnectionProtocol
 from aioquic.h3.connection import H3Connection
-from aioquic.h3.events import HeadersReceived, DatagramReceived
+from aioquic.h3.events import HeadersReceived, DatagramReceived, WebTransportStreamDataReceived
 from aioquic.quic.configuration import QuicConfiguration
 from aioquic.quic.events import ConnectionTerminated, StreamReset
 from cryptography import x509
@@ -64,6 +64,8 @@ class Client(QuicConnectionProtocol):
         super().__init__(*args, **kwargs)
         self.http = H3Connection(self._quic, enable_webtransport=True)
         self.events = asyncio.Queue()
+        self.stream_data = {}  # WebTransport stream id -> bytes received
+        self.stream_ended = set()  # WebTransport streams that received FIN
 
     def quic_event_received(self, event):
         if isinstance(event, (ConnectionTerminated, StreamReset)):
@@ -71,6 +73,12 @@ class Client(QuicConnectionProtocol):
         for http_event in self.http.handle_event(event):
             if isinstance(http_event, (HeadersReceived, DatagramReceived)):
                 self.events.put_nowait(http_event)
+            elif isinstance(http_event, WebTransportStreamDataReceived):
+                self.stream_data[http_event.stream_id] = (
+                    self.stream_data.get(http_event.stream_id, b"") + http_event.data
+                )
+                if http_event.stream_ended:
+                    self.stream_ended.add(http_event.stream_id)
 
     async def open_session(
         self,
@@ -108,6 +116,50 @@ class Client(QuicConnectionProtocol):
             self.http.send_headers(stream, headers)
         self.transmit()
         return stream, await asyncio.wait_for(self.events.get(), 5)
+
+    def open_bidi(self, session_id):
+        stream = self.http.create_webtransport_stream(session_id)
+        # aioquic does not tag its own bidirectional WebTransport streams, so the server's
+        # reply bytes would be misparsed without this.
+        with self.http._get_or_create_stream(stream) as state:
+            state.frame_type = 0x41
+            state.session_id = session_id
+        self.transmit()
+        return stream
+
+    def open_uni(self, session_id):
+        stream = self.http.create_webtransport_stream(session_id, is_unidirectional=True)
+        self.transmit()
+        return stream
+
+    def send(self, stream, data, fin=False):
+        self._quic.send_stream_data(stream, data, end_stream=fin)
+        self.transmit()
+
+    async def stream_echo(self, session_id):
+        """Bidirectional stream echoed with FIN; a client uni stream is echoed on a new
+        server-opened unidirectional stream."""
+
+        async def until(predicate, what):
+            for _ in range(500):
+                if predicate():
+                    return
+                await asyncio.sleep(0.01)
+            raise AssertionError(f"timeout waiting for {what}: {self.stream_data}")
+
+        bidi = self.open_bidi(session_id)
+        self.send(bidi, b"stream-")
+        self.send(bidi, b"echo", fin=True)
+        await until(lambda: bidi in self.stream_ended, "bidirectional echo FIN")
+        assert self.stream_data[bidi] == b"stream-echo", self.stream_data
+        uni = self.open_uni(session_id)
+        self.send(uni, b"uni-echo", fin=True)
+        await until(
+            lambda: any(s % 4 == 3 and s in self.stream_ended for s in self.stream_data),
+            "echo on a server-opened unidirectional stream",
+        )
+        (echoed,) = [s for s in self.stream_data if s % 4 == 3]
+        assert self.stream_data[echoed] == b"uni-echo", self.stream_data
 
     async def echo(self, stream, payload):
         self.http.send_datagram(stream, payload)
@@ -159,17 +211,45 @@ async def chromium_test(port, cert, executable):
                     });
                     transport.closed.catch(() => {});
                     await Promise.race([transport.ready, new Promise((_, reject) => setTimeout(() => reject(new Error('ready timeout')), 8000))]);
+                    const timeout = (ms, what) => new Promise((_, reject) => setTimeout(() => reject(new Error(what + ' timeout')), ms));
+                    const readAll = async (stream) => {
+                        const reader = stream.getReader();
+                        const chunks = [];
+                        for (;;) {
+                            const {value, done} = await Promise.race([reader.read(), timeout(5000, 'stream read')]);
+                            if (done) break;
+                            chunks.push(...value);
+                        }
+                        return new TextDecoder().decode(new Uint8Array(chunks));
+                    };
                     const writer = transport.datagrams.writable.getWriter();
                     const reader = transport.datagrams.readable.getReader();
                     await writer.write(new TextEncoder().encode('chromium-libwt'));
-                    const {value} = await Promise.race([reader.read(), new Promise((_, reject) => setTimeout(() => reject(new Error('datagram timeout')), 5000))]);
-                    writer.releaseLock(); reader.releaseLock(); transport.close();
-                    return new TextDecoder().decode(value);
+                    const {value} = await Promise.race([reader.read(), timeout(5000, 'datagram')]);
+                    writer.releaseLock(); reader.releaseLock();
+                    const bidi = await transport.createBidirectionalStream();
+                    const bidiWriter = bidi.writable.getWriter();
+                    await bidiWriter.write(new TextEncoder().encode('chromium-bidi'));
+                    await bidiWriter.close();
+                    const bidiEcho = await readAll(bidi.readable);
+                    const uni = await transport.createUnidirectionalStream();
+                    const uniWriter = uni.getWriter();
+                    await uniWriter.write(new TextEncoder().encode('chromium-uni'));
+                    await uniWriter.close();
+                    const incoming = transport.incomingUnidirectionalStreams.getReader();
+                    const {value: echoed} = await Promise.race([incoming.read(), timeout(5000, 'incoming stream')]);
+                    const uniEcho = await readAll(echoed);
+                    transport.close();
+                    return {datagram: new TextDecoder().decode(value), bidiEcho, uniEcho};
                 }""",
                     {"port": port, "hash": list(cert.fingerprint(hashes.SHA256()))},
                 )
-                assert result == "chromium-libwt", result
-                print("PASS Chromium WebTransport handshake and datagram echo")
+                assert result == {
+                    "datagram": "chromium-libwt",
+                    "bidiEcho": "chromium-bidi",
+                    "uniEcho": "chromium-uni",
+                }, result
+                print("PASS Chromium WebTransport handshake, datagram and stream echo")
             finally:
                 await browser.close()
     finally:
@@ -251,6 +331,10 @@ async def run(args):
                     )
                     await client.echo(stream, b"after-second-session-rejected")
                     print("PASS HTTP/3 CONNECT, echo, one-session limit")
+                    await client.stream_echo(stream)
+                    print(
+                        "PASS WebTransport stream echo: bidi with FIN, uni echoed on a server uni stream"
+                    )
                     second = certificate(directory)
                     process.send_signal(signal.SIGHUP)
                     await wait_log(log, "RELOADED", process)

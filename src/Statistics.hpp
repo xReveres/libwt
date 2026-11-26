@@ -90,7 +90,99 @@ struct DatagramCounters
     }
 };
 
-struct ServerCounters : DatagramCounters
+// Stream traffic counters. Prefix "" fills StreamStatistics, "stream_" the aggregates.
+struct StreamTrafficCounters
+{
+    std::atomic<uint64_t> bytes_received{0};
+    std::atomic<uint64_t> chunks_received{0};
+    std::atomic<uint64_t> bytes_sent{0};
+    std::atomic<uint64_t> sends{0};
+    std::atomic<uint64_t> send_rejected_size{0};
+    std::atomic<uint64_t> send_rejected_queue{0};
+    std::atomic<uint64_t> send_rejected_state{0};
+    std::atomic<uint64_t> send_errors{0};
+    std::atomic<uint64_t> queued_bytes{0};
+
+    void RecordReceive(size_t size)
+    {
+        ++chunks_received;
+        bytes_received += size;
+    }
+    void RecordSend(DatagramResult result, size_t size)
+    {
+        switch (result)
+        {
+        case DatagramResult::Accepted:
+            ++sends;
+            bytes_sent += size;
+            break;
+        case DatagramResult::Size:
+            ++send_rejected_size;
+            break;
+        case DatagramResult::Queue:
+            ++send_rejected_queue;
+            break;
+        case DatagramResult::State:
+            ++send_rejected_state;
+            break;
+        case DatagramResult::Error:
+            ++send_errors;
+            break;
+        }
+    }
+};
+
+struct StreamTotals
+{
+    StreamTrafficCounters traffic;
+    std::atomic<uint64_t> streams_opened{0};
+    std::atomic<uint64_t> streams_accepted{0};
+    std::atomic<uint64_t> streams_rejected{0};
+    std::atomic<uint64_t> streams_closed{0};
+    std::atomic<uint64_t> active_streams{0};
+
+    template <typename Snapshot> void FillStreams(Snapshot &r) const
+    {
+        constexpr auto o = std::memory_order_relaxed;
+        r.streams_opened = streams_opened.load(o);
+        r.streams_accepted = streams_accepted.load(o);
+        r.streams_rejected = streams_rejected.load(o);
+        r.streams_closed = streams_closed.load(o);
+        r.active_streams = active_streams.load(o);
+        r.stream_bytes_received = traffic.bytes_received.load(o);
+        r.stream_chunks_received = traffic.chunks_received.load(o);
+        r.stream_bytes_sent = traffic.bytes_sent.load(o);
+        r.stream_sends = traffic.sends.load(o);
+        r.stream_send_rejected_size = traffic.send_rejected_size.load(o);
+        r.stream_send_rejected_queue = traffic.send_rejected_queue.load(o);
+        r.stream_send_rejected_state = traffic.send_rejected_state.load(o);
+        r.stream_send_errors = traffic.send_errors.load(o);
+        r.stream_queued_bytes = traffic.queued_bytes.load(o);
+    }
+};
+
+struct StreamCounters : StreamTrafficCounters
+{
+    std::atomic<uint64_t> callback_errors{0};
+    StreamStatistics Snapshot() const
+    {
+        constexpr auto o = std::memory_order_relaxed;
+        StreamStatistics r;
+        r.bytes_received = bytes_received.load(o);
+        r.chunks_received = chunks_received.load(o);
+        r.bytes_sent = bytes_sent.load(o);
+        r.sends = sends.load(o);
+        r.send_rejected_size = send_rejected_size.load(o);
+        r.send_rejected_queue = send_rejected_queue.load(o);
+        r.send_rejected_state = send_rejected_state.load(o);
+        r.send_errors = send_errors.load(o);
+        r.queued_bytes = queued_bytes.load(o);
+        r.callback_errors = callback_errors.load(o);
+        return r;
+    }
+};
+
+struct ServerCounters : DatagramCounters, StreamTotals
 {
     std::atomic<uint64_t> connections_accepted{0};
     std::atomic<uint64_t> connections_rejected{0};
@@ -124,16 +216,18 @@ struct ServerCounters : DatagramCounters
         result.certificate_reload_errors =
             certificate_reload_errors.load(std::memory_order_relaxed);
         Fill(result);
+        FillStreams(result);
         return result;
     }
 };
 
-struct SessionCounters : DatagramCounters
+struct SessionCounters : DatagramCounters, StreamTotals
 {
     SessionStatistics Snapshot() const
     {
         SessionStatistics result;
         Fill(result);
+        FillStreams(result);
         return result;
     }
 };

@@ -55,7 +55,9 @@ if(NOT TARGET msquic)
         else()
             # An external OpenSSL (QUIC_USE_EXTERNAL_OPENSSL etc.) needs no OpenSSL submodule.
             set(LIBWT_MSQUIC_SUBMODULES submodules/openssl)
-            if(QUIC_USE_EXTERNAL_OPENSSL OR QUIC_OPENSSL_ROOT_DIR OR QUIC_OPENSSL_LIB_DIR)
+            if(QUIC_USE_EXTERNAL_OPENSSL
+               OR QUIC_OPENSSL_ROOT_DIR
+               OR QUIC_OPENSSL_LIB_DIR)
                 set(LIBWT_MSQUIC_SUBMODULES "")
             endif()
             FetchContent_Declare(
@@ -84,8 +86,14 @@ else()
     set(LIBWT_LIBRARY_TYPE STATIC)
 endif()
 add_library(
-    wt ${LIBWT_LIBRARY_TYPE} src/Server.cpp src/Connection.cpp src/Http3Protocol.cpp
-       src/Http3Utils.cpp src/QpackUtils.cpp)
+    wt
+    ${LIBWT_LIBRARY_TYPE}
+    src/Server.cpp
+    src/Connection.cpp
+    src/Http3Protocol.cpp
+    src/Http3Utils.cpp
+    src/QpackUtils.cpp
+    src/Stream.cpp)
 add_library(libwt::wt ALIAS wt)
 set_target_properties(
     wt
@@ -99,8 +107,8 @@ target_include_directories(wt PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_D
 if(msquic_SOURCE_DIR)
     target_include_directories(wt SYSTEM PRIVATE "${msquic_SOURCE_DIR}/src/inc")
 endif()
-# Installed file backing the msquic target: static MsQuic is an INTERFACE target naming
-# its monolithic archive (which also contains the OpenSSL archives it was built with).
+# Installed file backing the msquic target: static MsQuic is an INTERFACE target naming its
+# monolithic archive (which also contains the OpenSSL archives it was built with).
 get_target_property(LIBWT_MSQUIC_TYPE msquic TYPE)
 if(LIBWT_MSQUIC_TYPE STREQUAL "INTERFACE_LIBRARY")
     get_target_property(LIBWT_MSQUIC_FILE msquic INTERFACE_LINK_LIBRARIES)
@@ -110,8 +118,8 @@ endif()
 if(LIBWT_SHARED)
     target_link_libraries(wt PRIVATE msquic wt_qpack Threads::Threads)
 else()
-    # PRIVATE deps of a static library are exported as $<LINK_ONLY:...> for consumers.
-    # The static MsQuic archive does not carry MsQuic's base_link system libraries.
+    # PRIVATE deps of a static library are exported as $<LINK_ONLY:...> for consumers. The static
+    # MsQuic archive does not carry MsQuic's base_link system libraries.
     if(LIBWT_BUNDLE_MSQUIC AND LIBWT_MSQUIC_TYPE STREQUAL "INTERFACE_LIBRARY")
         cmake_path(GET LIBWT_MSQUIC_FILE FILENAME LIBWT_MSQUIC_FILE_NAME)
         set(LIBWT_MSQUIC_INSTALLED
@@ -141,6 +149,8 @@ if(LIBWT_BUILD_TESTS)
     add_test(NAME lifecycle COMMAND wt_lifecycle_tests)
     add_executable(wt_statistics_server tests/StatisticsServer.cpp)
     target_link_libraries(wt_statistics_server PRIVATE libwt::wt)
+    add_executable(wt_stream_server tests/StreamServer.cpp)
+    target_link_libraries(wt_stream_server PRIVATE libwt::wt)
     add_executable(wt_publication_tests tests/PublicationFailureTests.cpp)
     target_include_directories(wt_publication_tests PRIVATE src)
     if(msquic_SOURCE_DIR)

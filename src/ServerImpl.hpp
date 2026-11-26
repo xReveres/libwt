@@ -8,6 +8,7 @@
 #include <mutex>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 #include <utility>
 
 namespace libwt
@@ -26,6 +27,43 @@ struct Session::Impl
     std::function<DatagramResult(const void *, size_t)> send;
     std::function<void()> close;
     std::function<TransportStatistics()> transport;
+    std::function<StreamPtr(bool bidirectional)> open;
+    Session::StreamHandler stream_handler;
+};
+
+struct Stream::Impl
+{
+    const QUIC_API_TABLE *api = nullptr;
+    // Guards handle, send/receive state and handlers. Recursive because MsQuic may
+    // run StreamSend completions inline on its worker thread.
+    std::recursive_mutex mutex;
+    HQUIC handle = nullptr; // Null once Closed; only then may MsQuic close it.
+    std::atomic<uint64_t> id{UINT64_MAX};
+    uint64_t session_id = 0;
+    bool bidirectional = false;
+    bool local = false;
+    bool send_open = false;
+    bool receive_paused = false;
+    bool blocked = false;
+    std::atomic<bool> closed{false};
+    size_t queue_limit = 0;
+    Stream::DataHandler data_handler;
+    Stream::EventHandler event_handler;
+    detail::StreamCounters counters;
+    std::shared_ptr<detail::SessionCounters> session;
+    std::shared_ptr<detail::ServerCounters> total;
+
+    template <typename F> void Traffic(F f)
+    {
+        f(static_cast<detail::StreamTrafficCounters &>(counters));
+        f(session->traffic);
+        f(total->traffic);
+    }
+    template <typename F> void Totals(F f)
+    {
+        f(static_cast<detail::StreamTotals &>(*session));
+        f(static_cast<detail::StreamTotals &>(*total));
+    }
 };
 
 struct Server::Impl
@@ -42,6 +80,7 @@ struct Server::Impl
         bool pending_connect = false;
         bool session_stream = false;
         bool finished = false;
+        StreamPtr app; // Set once this is an accepted or opened WebTransport stream.
         Bytes input;
         Bytes capsules;
         ConnectHeaders headers;
@@ -52,6 +91,8 @@ struct Server::Impl
         Bytes bytes;
         QUIC_BUFFER buffer;
         std::shared_ptr<detail::SessionCounters> session_counters;
+        std::shared_ptr<libwt::Stream::Impl> stream; // WebTransport stream sends.
+        size_t app_bytes = 0;
         explicit SendBuffer(Bytes data, std::shared_ptr<detail::SessionCounters> counters = {})
             : bytes(std::move(data)), buffer{static_cast<uint32_t>(bytes.size()), bytes.data()},
               session_counters(std::move(counters))
@@ -74,6 +115,7 @@ struct Server::Impl
         // Until a size event arrives, DatagramSend itself enforces the peer/MTU limit.
         std::atomic<uint16_t> max_datagram{UINT16_MAX};
         std::atomic<unsigned> pending_sends{0};
+        std::mutex streams_mutex; // Guards the map only; never held across callbacks.
         std::unordered_map<HQUIC, std::shared_ptr<Stream>> streams;
         SessionPtr session;
         bool session_published = false;
@@ -89,6 +131,15 @@ struct Server::Impl
                                     const std::shared_ptr<detail::SessionCounters> &counters);
         bool Send(Stream &stream, Bytes bytes, QUIC_SEND_FLAGS flags = QUIC_SEND_FLAG_NONE);
         void FinishSession();
+        std::vector<std::shared_ptr<Stream>> StreamSnapshot();
+        void Track(const std::shared_ptr<Stream> &stream);
+        StreamPtr NewAppStream(const SessionPtr &owner_session, bool bidirectional, bool local);
+        StreamPtr OpenStream(uint64_t id, bool bidirectional);
+        void AcceptStream(Stream &stream, uint64_t session_id, size_t header_bytes);
+        void CloseAppStream(Stream &stream);
+        QUIC_STATUS OnAppStream(Stream &stream, QUIC_STREAM_EVENT &event);
+        void Release(Stream &stream);
+        void Emit(const StreamPtr &app, StreamEvent event);
         bool StartControl();
         void Reject(Stream &stream, unsigned status);
         void TryOpen(Stream &stream);

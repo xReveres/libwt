@@ -10,6 +10,16 @@ server.on('session', (session) => {
   const sample = session.transportStatistics();
   console.log(`SAMPLE available=${sample.available} session=${session.id}`);
   session.on('datagram', (data) => session.send(data));
+  // Streams are byte streams: echo bytes as they arrive and mirror FIN. A client
+  // unidirectional stream is echoed on a new server-opened unidirectional stream.
+  session.on('stream', (stream) => {
+    const out = stream.bidirectional ? stream : session.openUnidirectionalStream();
+    if (!out) return stream.stopSending(1);
+    console.log(`STREAM ${stream.id} ${stream.bidirectional ? 'bidi' : 'uni'}`);
+    stream.on('data', (data) => out.send(data));
+    stream.on('finish', () => out.finish());
+    stream.on('reset', (code) => out.reset(code));
+  });
   session.on('close', () => console.log('CLOSED'));
 });
 try {
@@ -30,13 +40,14 @@ const stop = () => {
   server.stop();
   const stats = server.statistics();
   console.log(
-    `STATS received=${stats.datagrams_received} sent=${stats.datagrams_sent} active=${stats.active_sessions}`,
+    `STATS received=${stats.datagrams_received} sent=${stats.datagrams_sent} active=${stats.active_sessions} streams=${stats.streams_accepted} stream_bytes=${stats.stream_bytes_received} active_streams=${stats.active_streams}`,
   );
   process.exit(
     stats.datagrams_received > 0n &&
       stats.datagrams_sent > 0n &&
       stats.sessions_rejected > 0n &&
       stats.active_sessions === 0n &&
+      stats.active_streams === 0n &&
       stats.sessions_accepted === stats.sessions_closed &&
       stats.connections_accepted === stats.connections_closed
       ? 0

@@ -1,4 +1,5 @@
 #include "ServerImpl.hpp"
+#include <algorithm>
 #include <arpa/inet.h>
 
 namespace libwt
@@ -31,9 +32,12 @@ HQUIC Server::Impl::CreateConfiguration(const std::string &cert, const std::stri
     settings.IsSet.IdleTimeoutMs = TRUE;
     settings.HandshakeIdleTimeoutMs = config.handshake_timeout_ms;
     settings.IsSet.HandshakeIdleTimeoutMs = TRUE;
-    settings.PeerBidiStreamCount = QuicStreamLimit;
+    // One CONNECT stream; three HTTP/3 control/QPACK streams.
+    settings.PeerBidiStreamCount =
+        static_cast<uint16_t>(std::min(65535u, config.max_incoming_bidirectional_streams + 1u));
     settings.IsSet.PeerBidiStreamCount = TRUE;
-    settings.PeerUnidiStreamCount = QuicStreamLimit;
+    settings.PeerUnidiStreamCount =
+        static_cast<uint16_t>(std::min(65535u, config.max_incoming_unidirectional_streams + 3u));
     settings.IsSet.PeerUnidiStreamCount = TRUE;
     settings.DatagramReceiveEnabled = TRUE;
     settings.IsSet.DatagramReceiveEnabled = TRUE;
@@ -180,9 +184,10 @@ bool Server::Start(std::string &error)
     }
     error.clear();
     if (s.config.certificate_file.empty() || s.config.private_key_file.empty() ||
-        !s.config.max_connections)
+        !s.config.max_connections || !s.config.stream_send_queue_bytes)
     {
-        error = "Certificate, private key and a positive connection limit are required";
+        error = "Certificate, private key, a positive connection limit and stream send queue "
+                "are required";
         s.Log(LogLevel::Error, error);
         return false;
     }
