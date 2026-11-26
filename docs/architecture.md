@@ -1,6 +1,6 @@
 # Architecture
 
-libwt is a shared C++17 library (`wt`, exported as `libwt::wt`). MsQuic owns QUIC,
+libwt is a C++17 library, shared by default and optionally static (`wt`, exported as `libwt::wt`). MsQuic owns QUIC,
 TLS, UDP transport, and transport worker threads. libwt implements the HTTP/3
 control and request handling needed to establish a WebTransport datagram session.
 

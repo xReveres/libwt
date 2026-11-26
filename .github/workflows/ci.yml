@@ -67,3 +67,43 @@ jobs:
             -DLIBWT_MSQUIC_LIBRARY="$PWD/build/install/lib/libmsquic.so"
           cmake --build build/consumer-subdirectory
           build/consumer-subdirectory/consumer
+  static:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      OPENSSL_VERSION: 3.5.4
+      LIBWT_OPENSSL_ROOT: ${{ github.workspace }}/openssl-static
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cache static OpenSSL
+        id: openssl-cache
+        uses: actions/cache@v4
+        with:
+          path: openssl-static
+          key: openssl-static-pic-${{ env.OPENSSL_VERSION }}
+      - name: Build static OpenSSL
+        if: steps.openssl-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL "https://github.com/openssl/openssl/releases/download/openssl-$OPENSSL_VERSION/openssl-$OPENSSL_VERSION.tar.gz" | tar xz -C "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP/openssl-$OPENSSL_VERSION"
+          ./Configure --prefix="$LIBWT_OPENSSL_ROOT" --libdir=lib no-shared no-tests -fPIC
+          make -j4
+          make install_sw
+      - name: Configure static
+        run: cmake --preset static
+      - name: Build static
+        run: cmake --build --preset static -j4
+      - name: CTest protocol and lifecycle
+        run: ctest --preset static
+      - name: Self-contained plugin consumer
+        run: |
+          cmake --install build/static --prefix "$PWD/build/static/install"
+          cmake -S tests/consumer-plugin -B build/static/consumer-plugin -DCMAKE_PREFIX_PATH="$PWD/build/static/install"
+          cmake --build build/static/consumer-plugin
+          plugin=build/static/consumer-plugin/libplugin.so
+          ldd "$plugin"
+          ! ldd "$plugin" | grep -E 'lib(wt|msquic|ssl|crypto)\.so'
+          nm -D --defined-only "$plugin"
+          ! nm -D --defined-only "$plugin" | grep -iE ' (SSL|EVP|CRYPTO|OPENSSL|BIO|X509|Ms?Quic|Cxplat|Quic)'
+          nm -D --defined-only "$plugin" | grep -w libwt_plugin_probe
+          python3 -c "import ctypes, sys; sys.exit(ctypes.CDLL(sys.argv[1]).libwt_plugin_probe())" "$plugin"

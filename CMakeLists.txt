@@ -11,6 +11,7 @@ endif()
 option(LIBWT_BUILD_TESTS "Build tests" ${PROJECT_IS_TOP_LEVEL})
 option(LIBWT_BUILD_EXAMPLES "Build examples" ${PROJECT_IS_TOP_LEVEL})
 option(LIBWT_BUILD_NODE "Build Node-API bindings" OFF)
+option(LIBWT_SHARED "Build libwt as a shared library" ON)
 option(LIBWT_USE_SYSTEM_MSQUIC "Use installed MsQuic headers and shared library" OFF)
 set(LIBWT_MSQUIC_SOURCE_DIR
     ""
@@ -34,7 +35,7 @@ if(NOT TARGET msquic)
             openssl
             CACHE STRING "MsQuic TLS provider")
         set(QUIC_BUILD_SHARED
-            ON
+            ${LIBWT_SHARED}
             CACHE BOOL "Build shared MsQuic")
         set(QUIC_BUILD_TOOLS
             OFF
@@ -52,11 +53,16 @@ if(NOT TARGET msquic)
             add_subdirectory("${LIBWT_MSQUIC_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/msquic")
             set(msquic_SOURCE_DIR "${LIBWT_MSQUIC_SOURCE_DIR}")
         else()
+            # An external OpenSSL (QUIC_USE_EXTERNAL_OPENSSL etc.) needs no OpenSSL submodule.
+            set(LIBWT_MSQUIC_SUBMODULES submodules/openssl)
+            if(QUIC_USE_EXTERNAL_OPENSSL OR QUIC_OPENSSL_ROOT_DIR OR QUIC_OPENSSL_LIB_DIR)
+                set(LIBWT_MSQUIC_SUBMODULES "")
+            endif()
             FetchContent_Declare(
                 msquic
                 GIT_REPOSITORY https://github.com/microsoft/msquic.git
                 GIT_TAG a01333cf7c2659cce0ff03ef3f21e1ff15bb5b83
-                GIT_SUBMODULES submodules/openssl GIT_SUBMODULES_RECURSE OFF)
+                GIT_SUBMODULES "${LIBWT_MSQUIC_SUBMODULES}" GIT_SUBMODULES_RECURSE OFF)
             FetchContent_MakeAvailable(msquic)
         endif()
     endif()
@@ -68,12 +74,18 @@ add_library(wt_qpack STATIC third_party/ls-qpack/lsqpack.c third_party/xxhash/xx
 set_target_properties(wt_qpack PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(
     wt_qpack
-    PUBLIC third_party/ls-qpack
+    PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/third_party/ls-qpack>"
     PRIVATE third_party/xxhash)
 target_compile_definitions(wt_qpack PRIVATE LS_QPACK_USE_LARGE_TABLES=0)
 
-add_library(wt SHARED src/Server.cpp src/Connection.cpp src/Http3Protocol.cpp src/Http3Utils.cpp
-                      src/QpackUtils.cpp)
+if(LIBWT_SHARED)
+    set(LIBWT_LIBRARY_TYPE SHARED)
+else()
+    set(LIBWT_LIBRARY_TYPE STATIC)
+endif()
+add_library(
+    wt ${LIBWT_LIBRARY_TYPE} src/Server.cpp src/Connection.cpp src/Http3Protocol.cpp
+       src/Http3Utils.cpp src/QpackUtils.cpp)
 add_library(libwt::wt ALIAS wt)
 set_target_properties(
     wt
@@ -87,7 +99,35 @@ target_include_directories(wt PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_D
 if(msquic_SOURCE_DIR)
     target_include_directories(wt SYSTEM PRIVATE "${msquic_SOURCE_DIR}/src/inc")
 endif()
-target_link_libraries(wt PRIVATE msquic wt_qpack Threads::Threads)
+# Installed file backing the msquic target: static MsQuic is an INTERFACE target naming
+# its monolithic archive (which also contains the OpenSSL archives it was built with).
+get_target_property(LIBWT_MSQUIC_TYPE msquic TYPE)
+if(LIBWT_MSQUIC_TYPE STREQUAL "INTERFACE_LIBRARY")
+    get_target_property(LIBWT_MSQUIC_FILE msquic INTERFACE_LINK_LIBRARIES)
+else()
+    set(LIBWT_MSQUIC_FILE "$<TARGET_FILE:msquic>")
+endif()
+if(LIBWT_SHARED)
+    target_link_libraries(wt PRIVATE msquic wt_qpack Threads::Threads)
+else()
+    # PRIVATE deps of a static library are exported as $<LINK_ONLY:...> for consumers.
+    # The static MsQuic archive does not carry MsQuic's base_link system libraries.
+    if(LIBWT_BUNDLE_MSQUIC AND LIBWT_MSQUIC_TYPE STREQUAL "INTERFACE_LIBRARY")
+        cmake_path(GET LIBWT_MSQUIC_FILE FILENAME LIBWT_MSQUIC_FILE_NAME)
+        set(LIBWT_MSQUIC_INSTALLED
+            "$<INSTALL_PREFIX>/${CMAKE_INSTALL_LIBDIR}/${LIBWT_MSQUIC_FILE_NAME}")
+    elseif(LIBWT_USE_SYSTEM_MSQUIC)
+        set(LIBWT_MSQUIC_INSTALLED "${LIBWT_MSQUIC_LIBRARY}")
+    endif()
+    target_link_libraries(
+        wt PRIVATE "$<BUILD_INTERFACE:msquic>" "$<INSTALL_INTERFACE:${LIBWT_MSQUIC_INSTALLED}>"
+                   wt_qpack Threads::Threads ${CMAKE_DL_LIBS})
+    foreach(LIBWT_SYSTEM_LIB IN ITEMS ATOMIC NUMA LIBURING)
+        if(${LIBWT_SYSTEM_LIB})
+            target_link_libraries(wt PRIVATE "${${LIBWT_SYSTEM_LIB}}")
+        endif()
+    endforeach()
+endif()
 target_compile_options(wt PRIVATE -Wall -Wextra -Wpedantic)
 
 if(LIBWT_BUILD_TESTS)
@@ -126,12 +166,17 @@ write_basic_package_version_file(
     "${CMAKE_CURRENT_BINARY_DIR}/libwtConfigVersion.cmake"
     VERSION ${PROJECT_VERSION}
     COMPATIBILITY SameMinorVersion)
+set(LIBWT_INSTALL_TARGETS wt)
+if(NOT LIBWT_SHARED)
+    list(APPEND LIBWT_INSTALL_TARGETS wt_qpack)
+endif()
 install(
-    TARGETS wt
+    TARGETS ${LIBWT_INSTALL_TARGETS}
     EXPORT libwtTargets
-    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
 if(LIBWT_BUNDLE_MSQUIC)
-    install(FILES "$<TARGET_FILE:msquic>" DESTINATION ${CMAKE_INSTALL_LIBDIR})
+    install(FILES "${LIBWT_MSQUIC_FILE}" DESTINATION ${CMAKE_INSTALL_LIBDIR})
     install(FILES "${msquic_SOURCE_DIR}/LICENSE" "${msquic_SOURCE_DIR}/THIRD-PARTY-NOTICES"
             DESTINATION ${CMAKE_INSTALL_DATADIR}/libwt/msquic)
 endif()

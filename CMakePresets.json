@@ -16,6 +16,16 @@
       "cacheVariables": {
         "LIBWT_BUILD_NODE": "ON"
       }
+    },
+    {
+      "name": "static",
+      "inherits": "default",
+      "binaryDir": "${sourceDir}/build/static",
+      "cacheVariables": {
+        "LIBWT_SHARED": "OFF",
+        "QUIC_USE_EXTERNAL_OPENSSL": "ON",
+        "QUIC_OPENSSL_ROOT_DIR": "$env{LIBWT_OPENSSL_ROOT}"
+      }
     }
   ],
   "buildPresets": [
@@ -26,6 +36,10 @@
     {
       "name": "node",
       "configurePreset": "node"
+    },
+    {
+      "name": "static",
+      "configurePreset": "static"
     }
   ],
   "testPresets": [
@@ -35,6 +49,11 @@
       "output": {
         "outputOnFailure": true
       }
+    },
+    {
+      "name": "static",
+      "inherits": "default",
+      "configurePreset": "static"
     }
   ]
 }

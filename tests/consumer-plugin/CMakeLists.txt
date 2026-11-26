@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.24)
+project(libwt_plugin_consumer LANGUAGES CXX)
+find_package(libwt CONFIG REQUIRED)
+add_library(plugin SHARED Plugin.cpp)
+target_link_libraries(plugin PRIVATE libwt::wt)
+target_link_options(plugin PRIVATE -Wl,--exclude-libs,ALL)
+set_target_properties(plugin PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
