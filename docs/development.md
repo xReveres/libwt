@@ -23,18 +23,19 @@ package before creating the environment.
 
 ## Test suites
 
-The three CTest entries do not launch a browser or run the Python interoperability
+The four CTest entries do not launch a browser or run the Python interoperability
 tests:
 
 ```sh
 ctest --preset default
 ```
 
-| CTest entry           | Coverage                                                            |
-| --------------------- | ------------------------------------------------------------------- |
-| `protocol`            | Variable integers, settings, QPACK headers and malformed input      |
-| `lifecycle`           | Startup validation, repeated stop, logging, callback exceptions     |
-| `publication_failure` | A failed HTTP 200 send must not publish a session or close callback |
+| CTest entry           | Coverage                                                                                                                                                                                           |
+| --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `protocol`            | Variable integers, settings, QPACK headers and malformed input                                                                                                                                     |
+| `lifecycle`           | Startup validation, repeated stop, logging, callback exceptions                                                                                                                                    |
+| `publication_failure` | A failed HTTP 200 send must not publish a session or close callback                                                                                                                                |
+| `client`              | In-process client-to-server loopback (`tests/ClientTests.cpp`): sessions, datagrams, streams in both directions, closes, rejection, certificate callback, unreachable server, `Connect` validation |
 
 Run the integration suite explicitly, with the Python environment activated:
 

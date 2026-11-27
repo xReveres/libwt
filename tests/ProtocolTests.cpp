@@ -191,5 +191,67 @@ int main()
     REQUIRE(!DecodeConnectHeaders(dynamic.data(), dynamic.size(), 0, headers));
     const Bytes large(MaxHeadersBytes + 1, 0);
     REQUIRE(!DecodeConnectHeaders(large.data(), large.size(), 0, headers));
+
+    // Client request round trip.
+    const auto strip = [](const Bytes &frame) {
+        size_t offset = 0;
+        uint64_t type = 0, length = 0;
+        REQUIRE(ReadVarInt(frame.data(), frame.size(), offset, type) && type == HeadersFrame);
+        REQUIRE(ReadVarInt(frame.data(), frame.size(), offset, length));
+        REQUIRE(offset + length == frame.size());
+        return Bytes(frame.begin() + static_cast<std::ptrdiff_t>(offset), frame.end());
+    };
+    const std::string long_path = "/" + std::string(299, 'p');
+    for (const auto &[path, origin] : {std::pair<std::string, std::string>{"/echo", "https://x.test"},
+                                       {long_path, "https://x.test"},
+                                       {"/echo", ""}})
+    {
+        const auto request = strip(ConnectRequest("example.com:4433", path, origin));
+        ConnectHeaders decoded;
+        REQUIRE(DecodeConnectHeaders(request.data(), request.size(), 0, decoded));
+        REQUIRE(decoded.method == "CONNECT" && decoded.scheme == "https" &&
+                decoded.protocol == "webtransport" && decoded.authority == "example.com:4433");
+        REQUIRE(decoded.path == path && decoded.origin == origin && decoded.status == 0);
+        REQUIRE(!DecodeResponseHeaders(request.data(), request.size(), 0, decoded));
+    }
+    for (unsigned status : {200u, 403u})
+    {
+        const auto response = strip(Response(status));
+        ConnectHeaders decoded;
+        REQUIRE(DecodeResponseHeaders(response.data(), response.size(), 0, decoded));
+        REQUIRE(decoded.status == status && decoded.method.empty() && decoded.path.empty());
+        REQUIRE(!DecodeConnectHeaders(response.data(), response.size(), 0, decoded));
+    }
+    for (const char *bad : {"99", "600", "2000", "20a", ""})
+    {
+        Bytes block{0, 0};
+        block.push_back(0x5f);
+        block.push_back(9);
+        block.push_back(static_cast<uint8_t>(std::string(bad).size()));
+        block.insert(block.end(), bad, bad + std::string(bad).size());
+        ConnectHeaders decoded;
+        REQUIRE(!DecodeResponseHeaders(block.data(), block.size(), 0, decoded));
+    }
+    const auto has_setting = [](const Bytes &stream, uint64_t wanted) {
+        size_t offset = 1; // Skip the control stream type.
+        uint64_t type = 0, length = 0;
+        REQUIRE(ReadVarInt(stream.data(), stream.size(), offset, type) && type == SettingsFrame);
+        REQUIRE(ReadVarInt(stream.data(), stream.size(), offset, length));
+        const size_t end = offset + length;
+        REQUIRE(end == stream.size());
+        bool found = false;
+        while (offset < end)
+        {
+            uint64_t id = 0, value = 0;
+            REQUIRE(ReadVarInt(stream.data(), end, offset, id) &&
+                    ReadVarInt(stream.data(), end, offset, value));
+            found |= id == wanted;
+        }
+        return found;
+    };
+    REQUIRE(has_setting(Settings(), EnableConnectProtocolSetting));
+    REQUIRE(has_setting(Settings(true), EnableConnectProtocolSetting));
+    REQUIRE(!has_setting(Settings(false), EnableConnectProtocolSetting));
+    REQUIRE(has_setting(Settings(false), DatagramSetting));
     std::cout << "libwt protocol tests passed\n";
 }

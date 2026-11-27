@@ -1,10 +1,10 @@
-#include "ServerImpl.hpp"
+#include "Endpoint.hpp"
 
 namespace libwt
 {
 using namespace detail;
 
-bool Server::Impl::Connection::Capsules(Stream &stream, const uint8_t *data, size_t size)
+bool detail::Endpoint::Connection::Capsules(Stream &stream, const uint8_t *data, size_t size)
 {
     if (size > MaxBufferedBytes - stream.capsules.size())
         return false;
@@ -40,7 +40,7 @@ bool Server::Impl::Connection::Capsules(Stream &stream, const uint8_t *data, siz
     return true;
 }
 
-void Server::Impl::Connection::Process(Stream &stream)
+void detail::Endpoint::Connection::Process(Stream &stream)
 {
     size_t consumed = 0;
     if (stream.kind == UINT64_MAX)
@@ -103,7 +103,8 @@ void Server::Impl::Connection::Process(Stream &stream)
         uint64_t type, length;
         if (!ReadVarInt(stream.input.data(), stream.input.size(), offset, type))
             break;
-        if (stream.kind == RequestStream && !stream.headers_seen && type == WebTransportStreamFrame)
+        if (stream.kind == RequestStream && !stream.local && !stream.headers_seen &&
+            type == WebTransportStreamFrame)
         {
             uint64_t session_id;
             offset = consumed;
@@ -137,14 +138,22 @@ void Server::Impl::Connection::Process(Stream &stream)
                     return;
                 }
                 settings_received = true;
-                for (auto &other : StreamSnapshot())
+                if (client)
                 {
-                    if (other->kind != RequestStream)
-                        continue;
-                    TryOpen(*other);
-                    if (!other->pending_connect && !other->finished)
-                        Process(*other);
+                    if (!peer_settings.datagrams || !peer_settings.webtransport)
+                        Fail("server does not support WebTransport with datagrams");
+                    else if (!SendConnect())
+                        Fail("cannot open the CONNECT stream");
                 }
+                else
+                    for (auto &other : StreamSnapshot())
+                    {
+                        if (other->kind != RequestStream)
+                            continue;
+                        TryOpen(*other);
+                        if (!other->pending_connect && !other->finished)
+                            Process(*other);
+                    }
             }
             else if (type == SettingsFrame || type == DataFrame || type == HeadersFrame ||
                      type == PushPromiseFrame || type == ReservedFrame2 || type == ReservedFrame6 ||
@@ -172,13 +181,31 @@ void Server::Impl::Connection::Process(Stream &stream)
                 return;
             }
             stream.headers_seen = true;
-            if (!DecodeConnectHeaders(payload, length, stream.id, stream.headers))
+            if (client)
             {
-                Shutdown(QpackDecompressionFailed);
-                return;
+                // Only the CONNECT stream carries HTTP; server-opened ones are WebTransport.
+                if (!stream.local)
+                {
+                    Shutdown(H3StreamCreationError);
+                    return;
+                }
+                if (!DecodeResponseHeaders(payload, length, stream.id, stream.headers))
+                {
+                    Shutdown(QpackDecompressionFailed);
+                    return;
+                }
+                OnResponse(stream);
             }
-            stream.pending_connect = true;
-            TryOpen(stream);
+            else
+            {
+                if (!DecodeConnectHeaders(payload, length, stream.id, stream.headers))
+                {
+                    Shutdown(QpackDecompressionFailed);
+                    return;
+                }
+                stream.pending_connect = true;
+                TryOpen(stream);
+            }
         }
         else if (type == DataFrame)
         {

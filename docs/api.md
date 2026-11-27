@@ -1,8 +1,11 @@
 # C++ API
 
-Public headers are [`Server.hpp`](../include/libwt/Server.hpp) and
+Public headers are [`Server.hpp`](../include/libwt/Server.hpp) for the server,
+[`Client.hpp`](../include/libwt/Client.hpp) for the client,
+[`Session.hpp`](../include/libwt/Session.hpp) for shared types, and
 [`Statistics.hpp`](../include/libwt/Statistics.hpp), in namespace `libwt`.
-Link against `libwt::wt`. `Server`, `Session`, and `Stream` are noncopyable; applications receive
+`Server.hpp` includes `Session.hpp`, so existing includes keep working.
+Link against `libwt::wt`. `Server`, `Client`, `Session`, and `Stream` are noncopyable; applications receive
 sessions as `SessionPtr` and streams as `StreamPtr`, aliases for `std::shared_ptr`.
 
 ## Minimal echo server
@@ -74,6 +77,9 @@ environment variables or configuration files.
 | `on_close`                            | Unset         | `void(const SessionPtr&)`; called when a published session ends                   |
 | `on_log`                              | Unset         | `void(const LogRecord&)`; warnings and errors                                     |
 
+`ServerConfig` extends `EndpointConfig`. The timeout, stream-limit, send-queue, and
+`on_session`/`on_close`/`on_log` fields are shared with `ClientConfig`.
+
 The advertised QUIC stream limits derive from the two `max_incoming_*` fields, so clients
 wait for a free slot; a stream that still exceeds the limit is reset with `H3_REQUEST_REJECTED`.
 
@@ -100,7 +106,34 @@ previous credentials. Existing sessions remain open after a successful reload.
 Stopping and restarting the same server object preserves its statistics and
 session ID sequence; successful rotation also updates the paths used on restart.
 
+## Client configuration
+
+`Client(ClientConfig config)` stores its configuration by value. `ClientConfig` extends
+`EndpointConfig`: the timeouts, incoming stream limits, `stream_send_queue_bytes`, and
+`on_close`/`on_log` behave as in the [server table](#server-configuration). `on_session`
+runs after HTTP 200 arrives.
+
+| Field                | Default  | Meaning                                                                                                                                                                                                                                       |
+| -------------------- | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `url`                | Required | `https://host[:port]/path`; the port defaults to `443`                                                                                                                                                                                        |
+| `origin`             | Empty    | Sent as the `origin` header when nonempty                                                                                                                                                                                                     |
+| `verify_certificate` | Unset    | `bool(const uint8_t *der, size_t size)`; receives the leaf certificate during the handshake and replaces trust-store validation when set. The library does no hashing: pin a SHA-256 hash here, as a browser's `serverCertificateHashes` does |
+| `on_failure`         | Unset    | `void(const std::string &reason)`; handshake, certificate, SETTINGS, or non-200 CONNECT failure, or `Close()` before a session. Neither `on_session` nor `on_close` is called afterwards                                                      |
+
+`Client` creates one QUIC connection carrying one session. `Session::GetRequest` returns the
+request that was sent, with the server's host and port.
+
+## Client operations
+
+| Method                                   | Behavior                                                                                                                                                                                                            |
+| ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `bool Connect(std::string &error)`       | Starts connecting and returns at once; the result arrives through `on_session` or `on_failure`. Returns false with `error` for invalid configuration, a start failure, or a connection already in progress or open. |
+| `void Close()`                           | Closes the connection and waits for all callbacks; do not call it from a callback.                                                                                                                                  |
+| `ServerStatistics GetStatistics() const` | Returns a `ServerStatistics` snapshot, as on the server.                                                                                                                                                            |
+
 ## Session operations
+
+Session operations apply to server and client sessions alike.
 
 | Method                                                          | Behavior                                                                                |
 | --------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
@@ -241,13 +274,13 @@ session are reset with `H3_REQUEST_REJECTED` and `WEBTRANSPORT_SESSION_GONE`.
 
 ## Callbacks and threading
 
-- Serialize `Start()`, `Stop()`, destruction, and certificate rotation in the application.
+- Serialize `Start()`, `Stop()`, destruction, and certificate rotation in the application. The same applies to `Client::Connect()`, `Close()`, and destruction.
 - Transport callbacks are serialized per connection, but different connections can
   invoke callbacks concurrently. Protect shared application state.
 - Logging can also occur synchronously from lifecycle operations; make the logger safe
   for calls from the application thread and transport threads.
 - Do not call `Stop()` or destroy the server from a native callback: it waits for callbacks
-  to complete. Signal an application thread to stop instead.
+  to complete. Signal an application thread to stop instead; `Client::Close()` follows the same rule.
 - Callback state must outlive `Stop()` or the server destructor. Declare captured
   state before the server, or explicitly stop before destroying that state.
 - Datagram and stream operations are thread-safe and nonblocking. Stream handlers run on

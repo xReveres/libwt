@@ -1,4 +1,4 @@
-#include "ServerImpl.hpp"
+#include "Endpoint.hpp"
 #include <algorithm>
 #include <cstring>
 
@@ -54,7 +54,7 @@ void Session::Close()
     impl_->close();
 }
 
-bool Server::Impl::Connection::ShutdownLocked(uint64_t error)
+bool detail::Endpoint::Connection::ShutdownLocked(uint64_t error)
 {
     if (handle && !closing)
     {
@@ -69,7 +69,7 @@ bool Server::Impl::Connection::ShutdownLocked(uint64_t error)
     return false;
 }
 
-void Server::Impl::Connection::Shutdown(uint64_t error)
+void detail::Endpoint::Connection::Shutdown(uint64_t error)
 {
     bool report = false;
     std::optional<uint64_t> session_id;
@@ -83,14 +83,14 @@ void Server::Impl::Connection::Shutdown(uint64_t error)
         owner.Log(LogLevel::Error, "Connection closed with HTTP/3 error code", session_id, error);
 }
 
-void Server::Impl::Connection::CloseSession(uint64_t id)
+void detail::Endpoint::Connection::CloseSession(uint64_t id)
 {
     std::lock_guard<std::mutex> lock(send_mutex);
     if (session_active && session && session->Id() == id)
         ShutdownLocked(H3NoError);
 }
 
-TransportStatistics Server::Impl::Connection::GetTransportStatistics(uint64_t id)
+TransportStatistics detail::Endpoint::Connection::GetTransportStatistics(uint64_t id)
 {
     std::lock_guard<std::mutex> lock(send_mutex);
     TransportStatistics result;
@@ -118,7 +118,7 @@ TransportStatistics Server::Impl::Connection::GetTransportStatistics(uint64_t id
 }
 
 DatagramResult
-Server::Impl::Connection::SendDatagram(uint64_t id, const void *data, size_t size,
+detail::Endpoint::Connection::SendDatagram(uint64_t id, const void *data, size_t size,
                                        const std::shared_ptr<detail::SessionCounters> &counters)
 {
     if (!data && size)
@@ -171,7 +171,7 @@ Server::Impl::Connection::SendDatagram(uint64_t id, const void *data, size_t siz
     }
 }
 
-bool Server::Impl::Connection::Send(Stream &stream, Bytes bytes, QUIC_SEND_FLAGS flags)
+bool detail::Endpoint::Connection::Send(Stream &stream, Bytes bytes, QUIC_SEND_FLAGS flags)
 {
     if (pending_sends >= MaxPendingSends)
     {
@@ -192,7 +192,7 @@ bool Server::Impl::Connection::Send(Stream &stream, Bytes bytes, QUIC_SEND_FLAGS
     return true;
 }
 
-void Server::Impl::Connection::FinishSession()
+void detail::Endpoint::Connection::FinishSession()
 {
     SessionPtr ended;
     bool published = false;
@@ -222,11 +222,11 @@ void Server::Impl::Connection::FinishSession()
         ++owner.counters->sessions_closed;
         --owner.counters->active_sessions;
     }
-    if (ended && published && owner.config.on_close)
+    if (ended && published && owner.Config().on_close)
     {
         try
         {
-            owner.config.on_close(ended);
+            owner.Config().on_close(ended);
         }
         catch (...)
         {
@@ -236,7 +236,7 @@ void Server::Impl::Connection::FinishSession()
     }
 }
 
-bool Server::Impl::Connection::StartControl()
+bool detail::Endpoint::Connection::StartControl()
 {
     auto stream = std::make_shared<Stream>();
     stream->connection = this;
@@ -248,58 +248,11 @@ bool Server::Impl::Connection::StartControl()
     Track(stream);
     if (QUIC_FAILED(owner.api->StreamStart(stream->handle, QUIC_STREAM_START_FLAG_IMMEDIATE)))
         return false;
-    return Send(*stream, Settings());
+    return Send(*stream, detail::Settings(!client));
 }
 
-void Server::Impl::Connection::Reject(Stream &stream, unsigned status)
+SessionPtr detail::Endpoint::Connection::NewSession(Request incoming)
 {
-    ++owner.counters->sessions_rejected;
-    owner.Log(LogLevel::Warning, "CONNECT rejected with HTTP status", {}, status);
-    stream.finished = true;
-    Send(stream, Response(status), QUIC_SEND_FLAG_FIN);
-    owner.api->StreamShutdown(stream.handle, QUIC_STREAM_SHUTDOWN_FLAG_ABORT_RECEIVE,
-                              H3RequestRejected);
-}
-
-void Server::Impl::Connection::TryOpen(Stream &stream)
-{
-    if (!stream.pending_connect || !settings_received || stream.finished)
-        return;
-    stream.pending_connect = false;
-    if (!peer_settings.datagrams || !peer_settings.webtransport)
-    {
-        Reject(stream, 400);
-        return;
-    }
-    if (session_used)
-    {
-        ++owner.counters->sessions_rejected;
-        owner.Log(LogLevel::Warning,
-                  "CONNECT rejected because the connection already has a session");
-        stream.finished = true;
-        owner.api->StreamShutdown(stream.handle, QUIC_STREAM_SHUTDOWN_FLAG_ABORT,
-                                  H3RequestRejected);
-        return;
-    }
-    Request incoming = request;
-    incoming.authority = stream.headers.authority;
-    incoming.path = stream.headers.path;
-    incoming.origin = stream.headers.origin;
-    bool accepted = false;
-    try
-    {
-        accepted = owner.config.on_request && owner.config.on_request(incoming);
-    }
-    catch (...)
-    {
-        ++owner.counters->callback_errors;
-        owner.Log(LogLevel::Error, "on_request callback threw");
-    }
-    if (!accepted)
-    {
-        Reject(stream, 403);
-        return;
-    }
     auto state = std::make_shared<Session::Impl>();
     state->id = ++owner.next_session;
     state->request = std::move(incoming);
@@ -328,52 +281,48 @@ void Server::Impl::Connection::TryOpen(Stream &stream)
         if (auto connection = weak.lock())
             connection->CloseSession(id);
     };
-    auto opened = SessionPtr(new Session(std::move(state)));
-    bool can_open = false;
+    return SessionPtr(new Session(std::move(state)));
+}
+
+bool detail::Endpoint::Connection::Activate(Stream &stream, const SessionPtr &opened)
+{
     {
         std::lock_guard<std::mutex> lock(send_mutex);
-        can_open = handle && !closing;
-        if (can_open)
-        {
-            session = opened;
-            session_stream_id = stream.id;
-            session_active = true;
-        }
-    }
-    if (!can_open)
-    {
-        Reject(stream, 403);
-        return;
+        if (!handle || closing)
+            return false;
+        session = opened;
+        session_stream_id = stream.id;
+        session_active = true;
     }
     ++owner.counters->sessions_accepted;
     ++owner.counters->active_sessions;
     session_used = true;
     stream.session_stream = true;
-    if (!Send(stream, Response(200)))
-        FinishSession();
-    else
+    return true;
+}
+
+void detail::Endpoint::Connection::Publish(const SessionPtr &opened)
+{
     {
-        {
-            std::lock_guard<std::mutex> lock(send_mutex);
-            session_published = true;
-        }
-        if (owner.config.on_session)
-        {
-            try
-            {
-                owner.config.on_session(opened);
-            }
-            catch (...)
-            {
-                detail::RecordCallbackError(*owner.counters, *session_counters);
-                owner.Log(LogLevel::Error, "on_session callback threw", opened->Id());
-                Shutdown(H3GeneralError);
-            }
-        }
+        std::lock_guard<std::mutex> lock(send_mutex);
+        session_published = true;
+    }
+    const auto &on_session = owner.Config().on_session;
+    if (!on_session)
+        return;
+    try
+    {
+        on_session(opened);
+    }
+    catch (...)
+    {
+        detail::RecordCallbackError(*owner.counters, *opened->impl_->counters);
+        owner.Log(LogLevel::Error, "on_session callback threw", opened->Id());
+        Shutdown(H3GeneralError);
     }
 }
 
-QUIC_STATUS Server::Impl::Connection::OnStream(Stream &stream, QUIC_STREAM_EVENT &event)
+QUIC_STATUS detail::Endpoint::Connection::OnStream(Stream &stream, QUIC_STREAM_EVENT &event)
 {
     if (stream.app)
         return OnAppStream(stream, event);
@@ -382,6 +331,8 @@ QUIC_STATUS Server::Impl::Connection::OnStream(Stream &stream, QUIC_STREAM_EVENT
     case QUIC_STREAM_EVENT_START_COMPLETE:
         if (QUIC_FAILED(event.START_COMPLETE.Status))
             Shutdown(H3StreamCreationError);
+        else
+            stream.id = event.START_COMPLETE.ID; // The client's CONNECT stream.
         break;
     case QUIC_STREAM_EVENT_RECEIVE:
         if (stream.finished)
@@ -416,8 +367,14 @@ QUIC_STATUS Server::Impl::Connection::OnStream(Stream &stream, QUIC_STREAM_EVENT
         if (stream.kind == ControlStream || stream.kind == QpackEncoderStream ||
             stream.kind == QpackDecoderStream)
             Shutdown(H3ClosedCriticalStream);
+        else if (client && stream.local && event.Type == QUIC_STREAM_EVENT_PEER_RECEIVE_ABORTED)
+            // A rejecting server stops our CONNECT stream; its response may still follow.
+            owner.api->StreamShutdown(stream.handle, QUIC_STREAM_SHUTDOWN_FLAG_ABORT_SEND,
+                                      H3NoError);
         else
         {
+            if (client && stream.local && !stream.session_stream)
+                Fail("CONNECT stream ended without a 2xx response");
             if (stream.session_stream)
                 FinishSession();
             if (!stream.input.empty() || !stream.capsules.empty())
@@ -436,7 +393,7 @@ QUIC_STATUS Server::Impl::Connection::OnStream(Stream &stream, QUIC_STREAM_EVENT
     return QUIC_STATUS_SUCCESS;
 }
 
-void Server::Impl::Connection::Release(Stream &stream)
+void detail::Endpoint::Connection::Release(Stream &stream)
 {
     HQUIC quic = std::exchange(stream.handle, nullptr);
     owner.api->StreamClose(quic);
@@ -444,7 +401,8 @@ void Server::Impl::Connection::Release(Stream &stream)
     streams.erase(quic);
 }
 
-std::vector<std::shared_ptr<Server::Impl::Stream>> Server::Impl::Connection::StreamSnapshot()
+std::vector<std::shared_ptr<detail::Endpoint::Stream>>
+detail::Endpoint::Connection::StreamSnapshot()
 {
     std::vector<std::shared_ptr<Stream>> result;
     std::lock_guard<std::mutex> lock(streams_mutex);
@@ -453,7 +411,7 @@ std::vector<std::shared_ptr<Server::Impl::Stream>> Server::Impl::Connection::Str
     return result;
 }
 
-void Server::Impl::Connection::Track(const std::shared_ptr<Stream> &stream)
+void detail::Endpoint::Connection::Track(const std::shared_ptr<Stream> &stream)
 {
     std::lock_guard<std::mutex> lock(streams_mutex);
     streams.emplace(stream->handle, stream);
@@ -465,7 +423,7 @@ static std::optional<uint32_t> ApplicationCode(uint64_t code)
     return Http3ToWebTransportError(code, result) ? std::optional<uint32_t>(result) : std::nullopt;
 }
 
-StreamPtr Server::Impl::Connection::NewAppStream(const SessionPtr &owner_session,
+StreamPtr detail::Endpoint::Connection::NewAppStream(const SessionPtr &owner_session,
                                                  bool bidirectional, bool local)
 {
     auto impl = std::make_shared<libwt::Stream::Impl>();
@@ -474,13 +432,13 @@ StreamPtr Server::Impl::Connection::NewAppStream(const SessionPtr &owner_session
     impl->bidirectional = bidirectional;
     impl->local = local;
     impl->send_open = bidirectional || local;
-    impl->queue_limit = owner.config.stream_send_queue_bytes;
+    impl->queue_limit = owner.Config().stream_send_queue_bytes;
     impl->session = owner_session->impl_->counters;
     impl->total = owner.counters;
     return StreamPtr(new libwt::Stream(std::move(impl)));
 }
 
-StreamPtr Server::Impl::Connection::OpenStream(uint64_t id, bool bidirectional)
+StreamPtr detail::Endpoint::Connection::OpenStream(uint64_t id, bool bidirectional)
 {
     std::unique_lock<std::mutex> lock(send_mutex);
     if (!handle || closing || !session_active || !session || session->Id() != id)
@@ -528,7 +486,7 @@ StreamPtr Server::Impl::Connection::OpenStream(uint64_t id, bool bidirectional)
     return stream->app;
 }
 
-void Server::Impl::Connection::AcceptStream(Stream &stream, uint64_t session_id,
+void detail::Endpoint::Connection::AcceptStream(Stream &stream, uint64_t session_id,
                                             size_t header_bytes)
 {
     const bool bidirectional = stream.kind == RequestStream;
@@ -568,8 +526,8 @@ void Server::Impl::Connection::AcceptStream(Stream &stream, uint64_t session_id,
         if (!current->impl_->closed)
             handler = current->impl_->stream_handler;
     }
-    const size_t limit = bidirectional ? owner.config.max_incoming_bidirectional_streams
-                                       : owner.config.max_incoming_unidirectional_streams;
+    const size_t limit = bidirectional ? owner.Config().max_incoming_bidirectional_streams
+                                       : owner.Config().max_incoming_unidirectional_streams;
     if (!handler || static_cast<size_t>(active) >= limit)
     {
         ++counters.streams_rejected;
@@ -600,7 +558,7 @@ void Server::Impl::Connection::AcceptStream(Stream &stream, uint64_t session_id,
     }
 }
 
-void Server::Impl::Connection::Emit(const StreamPtr &app, StreamEvent event)
+void detail::Endpoint::Connection::Emit(const StreamPtr &app, StreamEvent event)
 {
     auto &a = *app->impl_;
     libwt::Stream::EventHandler handler;
@@ -623,7 +581,7 @@ void Server::Impl::Connection::Emit(const StreamPtr &app, StreamEvent event)
     }
 }
 
-void Server::Impl::Connection::CloseAppStream(Stream &stream)
+void detail::Endpoint::Connection::CloseAppStream(Stream &stream)
 {
     auto app = stream.app;
     auto &a = *app->impl_;
@@ -659,7 +617,7 @@ void Server::Impl::Connection::CloseAppStream(Stream &stream)
     }
 }
 
-QUIC_STATUS Server::Impl::Connection::OnAppStream(Stream &stream, QUIC_STREAM_EVENT &event)
+QUIC_STATUS detail::Endpoint::Connection::OnAppStream(Stream &stream, QUIC_STREAM_EVENT &event)
 {
     const auto app = stream.app;
     auto &a = *app->impl_;
@@ -752,7 +710,7 @@ QUIC_STATUS Server::Impl::Connection::OnAppStream(Stream &stream, QUIC_STREAM_EV
     return QUIC_STATUS_SUCCESS;
 }
 
-QUIC_STATUS QUIC_API Server::Impl::Connection::StreamCallback(HQUIC, void *context,
+QUIC_STATUS QUIC_API detail::Endpoint::Connection::StreamCallback(HQUIC, void *context,
                                                               QUIC_STREAM_EVENT *event)
 {
     auto *stream = static_cast<Stream *>(context);
@@ -773,7 +731,7 @@ QUIC_STATUS QUIC_API Server::Impl::Connection::StreamCallback(HQUIC, void *conte
     }
 }
 
-QUIC_STATUS Server::Impl::Connection::OnEvent(QUIC_CONNECTION_EVENT &event)
+QUIC_STATUS detail::Endpoint::Connection::OnEvent(QUIC_CONNECTION_EVENT &event)
 {
     switch (event.Type)
     {
@@ -803,8 +761,8 @@ QUIC_STATUS Server::Impl::Connection::OnEvent(QUIC_CONNECTION_EVENT &event)
         const auto snapshot = StreamSnapshot();
         if (static_cast<size_t>(std::count_if(snapshot.begin(), snapshot.end(),
                                               [](const auto &s) { return !s->local; })) >
-            size_t(owner.config.max_incoming_bidirectional_streams) +
-                owner.config.max_incoming_unidirectional_streams + MaxStreamsPerConnection)
+            size_t(owner.Config().max_incoming_bidirectional_streams) +
+                owner.Config().max_incoming_unidirectional_streams + MaxStreamsPerConnection)
             Shutdown(H3ExcessiveLoad);
         break;
     }
@@ -884,11 +842,19 @@ QUIC_STATUS Server::Impl::Connection::OnEvent(QUIC_CONNECTION_EVENT &event)
             --pending_sends;
         }
         break;
+    case QUIC_CONNECTION_EVENT_PEER_CERTIFICATE_RECEIVED:
+        return OnCertificate(event);
     case QUIC_CONNECTION_EVENT_SHUTDOWN_INITIATED_BY_TRANSPORT:
     case QUIC_CONNECTION_EVENT_SHUTDOWN_INITIATED_BY_PEER:
     {
         std::lock_guard<std::mutex> lock(send_mutex);
         closing = true;
+        if (failure.empty())
+            failure = event.Type == QUIC_CONNECTION_EVENT_SHUTDOWN_INITIATED_BY_PEER
+                          ? "closed by the server with error code " +
+                                std::to_string(event.SHUTDOWN_INITIATED_BY_PEER.ErrorCode)
+                          : "QUIC connection failed with status " +
+                                std::to_string(event.SHUTDOWN_INITIATED_BY_TRANSPORT.Status);
     }
         FinishSession();
         break;
@@ -910,6 +876,8 @@ QUIC_STATUS Server::Impl::Connection::OnEvent(QUIC_CONNECTION_EVENT &event)
             closing = true;
         }
         owner.api->ConnectionClose(old);
+        if (client && !session_used)
+            owner.OnFailure(failure.empty() ? "connection closed before a session" : failure);
         std::lock_guard<std::mutex> lock(owner.connections_mutex);
         owner.connections.erase(old);
         ++owner.counters->connections_closed;
@@ -923,7 +891,7 @@ QUIC_STATUS Server::Impl::Connection::OnEvent(QUIC_CONNECTION_EVENT &event)
     return QUIC_STATUS_SUCCESS;
 }
 
-QUIC_STATUS QUIC_API Server::Impl::Connection::Callback(HQUIC, void *context,
+QUIC_STATUS QUIC_API detail::Endpoint::Connection::Callback(HQUIC, void *context,
                                                         QUIC_CONNECTION_EVENT *event)
 {
     auto connection = static_cast<Connection *>(context)->shared_from_this();

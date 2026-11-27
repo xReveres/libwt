@@ -2,11 +2,12 @@
 
 libwt is a C++17 library, shared by default and optionally static (`wt`, exported as `libwt::wt`). MsQuic owns QUIC,
 TLS, UDP transport, and transport worker threads. libwt implements the HTTP/3
-control and request handling needed to establish a WebTransport session carrying datagrams and streams.
+control and request handling needed to establish a WebTransport session carrying datagrams and streams,
+as a server or as a client.
 
 ```mermaid
 flowchart LR
-    Client[WebTransport client] <-->|QUIC / TLS / UDP| MsQuic
+    Peer[WebTransport peer] <-->|QUIC / TLS / UDP| MsQuic
     MsQuic <--> Protocol[HTTP/3 and QPACK handling]
     Protocol <--> Session[libwt Session]
     Session <--> Streams[libwt Streams]
@@ -15,13 +16,17 @@ flowchart LR
     Streams <--> Bridge
     Session <--> Bridge[Node native event queue]
     Bridge -->|poll every 5 ms| JS[JavaScript EventEmitter]
+    ServerRole[libwt Server] -->|listener, admission, TLS| MsQuic
+    ClientRole[libwt Client] -->|connect, CONNECT, certificate check| MsQuic
 ```
 
 ## Directory structure
 
 ```text
-include/libwt/       Public C++ headers: server, session, configuration, statistics
-src/                Native implementation and internal protocol helpers
+include/libwt/       Public C++ headers: server, client, session, configuration, statistics
+src/Common/         Shared endpoint state, connections, streams, HTTP/3, QPACK, statistics
+src/Server/         Listener, TLS configuration and rotation, CONNECT admission
+src/Client/         Client connection, CONNECT request, response handling and certificate callback
 bindings/node/      Node-API addon, CommonJS wrapper, declarations, unit tests
 examples/           Native and Node echo servers and a browser client
 tests/              Native tests, Python clients, Node fixtures, CMake consumers
@@ -38,27 +43,35 @@ from the local package in `bindings/node/`.
 
 ## Components
 
-| Component                      | Responsibility                                                                |
-| ------------------------------ | ----------------------------------------------------------------------------- |
-| `include/libwt/Server.hpp`     | Public `Server`, `Session`, `Stream`, admission and logging callbacks         |
-| `include/libwt/Statistics.hpp` | Public server, session, stream, and transport snapshots                       |
-| `src/Server.cpp`               | Listener lifecycle, connection admission, TLS configuration and rotation      |
-| `src/ServerImpl.hpp`           | Internal connection, stream, session, and send-buffer state                   |
-| `src/Connection.cpp`           | MsQuic callbacks, session publication, datagrams, shutdown, transport samples |
-| `src/Stream.cpp`               | WebTransport streams: signal parsing, send queue, flow control, lifecycle     |
-| `src/Http3Protocol.cpp`        | Incremental stream/frame parsing, SETTINGS, CONNECT, close capsules           |
-| `src/Http3Utils.*`             | QUIC variable integers, frame construction, settings, fixed limits            |
-| `src/QpackUtils.cpp`           | Bounded CONNECT header decoding and validation through ls-qpack               |
-| `src/Statistics.hpp`           | Atomic counters and snapshot construction                                     |
-| `bindings/node/addon.cpp`      | Node-API handles, native event queues, configuration and value conversion     |
-| `bindings/node/index.js`       | Polling, session identity, JavaScript event dispatch                          |
-| `bindings/node/index.d.ts`     | Public TypeScript declarations                                                |
+| Component                      | Responsibility                                                                   |
+| ------------------------------ | -------------------------------------------------------------------------------- |
+| `include/libwt/Server.hpp`     | Public `Server`, `ServerConfig`, admission and logging callbacks                 |
+| `include/libwt/Client.hpp`     | Public `Client` and `ClientConfig`, certificate and failure callbacks            |
+| `include/libwt/Session.hpp`    | Shared public types: `Session`, `Stream`, `EndpointConfig`, events               |
+| `include/libwt/Statistics.hpp` | Public server, session, stream, and transport snapshots                          |
+| `src/Server/Server.cpp`        | Listener lifecycle, connection limit, TLS configuration and rotation             |
+| `src/Server/Admission.cpp`     | CONNECT admission (`on_request`) and HTTP rejection responses                    |
+| `src/Server/ServerImpl.hpp`    | `Server::Impl`: the server role of the shared endpoint                           |
+| `src/Client/Client.cpp`        | Client connection, CONNECT request, response handling, certificate callback      |
+| `src/Common/Endpoint.hpp`      | Internal endpoint, connection, stream, session, and send-buffer state            |
+| `src/Common/Endpoint.cpp`      | Logging, common MsQuic settings, registration and endpoint shutdown              |
+| `src/Common/Connection.cpp`    | MsQuic callbacks, session publication, datagrams, shutdown, transport samples    |
+| `src/Common/Stream.cpp`        | WebTransport streams: signal parsing, send queue, flow control, lifecycle        |
+| `src/Common/Http3Protocol.cpp` | Incremental stream/frame parsing, SETTINGS, CONNECT, close capsules              |
+| `src/Common/Http3Utils.*`      | QUIC variable integers, frames, SETTINGS, CONNECT request/response, fixed limits |
+| `src/Common/QpackUtils.cpp`    | Bounded request/response header decoding and validation through ls-qpack         |
+| `src/Common/Statistics.hpp`    | Atomic counters and snapshot construction                                        |
+| `bindings/node/addon.cpp`      | Node-API handles, native event queues, configuration and value conversion        |
+| `bindings/node/index.js`       | Polling, session identity, JavaScript event dispatch                             |
+| `bindings/node/index.d.ts`     | Public TypeScript declarations                                                   |
 
 MsQuic is normally fetched at the commit recorded in `CMakeLists.txt`. ls-qpack and
 xxHash are compiled into a private static codec target and linked into `wt`.
 Applications do not need to include their headers.
 
 ## Connection and session lifecycle
+
+### Server
 
 1. The listener checks the configured connection limit and assigns a TLS configuration.
 2. After the QUIC handshake, the server sends its HTTP/3 settings.
@@ -71,6 +84,21 @@ Applications do not need to include their headers.
 7. Streams are associated with the session by its CONNECT stream ID (see [streams](#streams)).
 8. Closing a session through the public API shuts down its QUIC connection. A peer
    close capsule or request-stream closure also ends the session.
+
+### Client
+
+1. `Connect` validates the configuration and starts the QUIC connection without blocking.
+   The leaf certificate is checked by `verify_certificate` when set, otherwise by the system trust store.
+2. The client sends its HTTP/3 SETTINGS, without ENABLE_CONNECT_PROTOCOL.
+3. It waits for the server's SETTINGS, which must confirm WebTransport and datagrams.
+4. It sends an extended CONNECT with `:protocol=webtransport`, adding
+   `sec-webtransport-http3-draft02: 1` for draft-02 servers.
+5. HTTP 200 publishes the session through `on_session`. A handshake, certificate, SETTINGS,
+   or non-200 failure calls `on_failure` instead; neither `on_session` nor `on_close` runs.
+6. Datagrams, streams, and close capsules follow the server rules. Server-opened streams reach
+   the session's stream handler.
+7. A published session ends through `Close()`, a CLOSE capsule, or connection loss, and
+   `on_close` runs. `Client::Close()` waits for callbacks.
 
 The server owns active connections, and each connection owns its active session.
 Public session handles use shared ownership; their operations refer back to a

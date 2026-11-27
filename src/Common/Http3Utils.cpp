@@ -44,7 +44,7 @@ Bytes Frame(uint64_t type, const Bytes &payload)
     return out;
 }
 
-Bytes Settings()
+Bytes Settings(bool server)
 {
     Bytes payload;
     for (auto setting : {std::pair<uint64_t, uint64_t>{QpackMaxTableCapacitySetting, 0},
@@ -55,6 +55,8 @@ Bytes Settings()
                          {WebTransportDraft02Setting, 1},
                          {WebTransportDraft07Setting, 1}})
     {
+        if (!server && setting.first == EnableConnectProtocolSetting)
+            continue;
         WriteVarInt(payload, setting.first);
         WriteVarInt(payload, setting.second);
     }
@@ -64,6 +66,50 @@ Bytes Settings()
     return out;
 }
 
+namespace
+{
+// RFC 7541 section 5.1 prefix integer; `first` holds the pattern bits above the prefix.
+void WritePrefixInt(Bytes &out, uint8_t first, unsigned prefix_bits, uint64_t value)
+{
+    const uint64_t max = (uint64_t(1) << prefix_bits) - 1;
+    if (value < max)
+    {
+        out.push_back(first | static_cast<uint8_t>(value));
+        return;
+    }
+    out.push_back(first | static_cast<uint8_t>(max));
+    value -= max;
+    while (value >= 128)
+    {
+        out.push_back(static_cast<uint8_t>(value % 128 + 128));
+        value /= 128;
+    }
+    out.push_back(static_cast<uint8_t>(value));
+}
+
+// Non-Huffman string value: H=0, 7-bit length prefix.
+void WriteValue(Bytes &out, const std::string &value)
+{
+    WritePrefixInt(out, 0, 7, value.size());
+    out.insert(out.end(), value.begin(), value.end());
+}
+
+// Literal with static name reference (01NT xxxx, N=0, T=1).
+void WriteNameRef(Bytes &out, unsigned index, const std::string &value)
+{
+    WritePrefixInt(out, 0x50, 4, index);
+    WriteValue(out, value);
+}
+
+// Literal with literal name (001N Hxxx, N=0, H=0).
+void WriteLiteral(Bytes &out, const std::string &name, const std::string &value)
+{
+    WritePrefixInt(out, 0x20, 3, name.size());
+    out.insert(out.end(), name.begin(), name.end());
+    WriteValue(out, value);
+}
+} // namespace
+
 Bytes Response(unsigned status)
 {
     // QPACK without dynamic entries: Required Insert Count=0, Delta Base=0.
@@ -71,20 +117,25 @@ Bytes Response(unsigned status)
     if (status == 200)
         block.push_back(0xd9); // Static table index 25: :status=200.
     else
-    {
-        block.push_back(0x5f); // Literal value, static name index 24 (:status).
-        block.push_back(9);
-        const std::string value = std::to_string(status);
-        block.push_back(static_cast<uint8_t>(value.size()));
-        block.insert(block.end(), value.begin(), value.end());
-    }
+        WriteNameRef(block, 24, std::to_string(status)); // Static index 24 (:status).
     // draft-02 compatibility; harmless for draft-07 clients.
-    const std::string name = "sec-webtransport-http3-draft", value = "draft02";
-    block.push_back(0x27);
-    block.push_back(static_cast<uint8_t>(name.size() - 7));
-    block.insert(block.end(), name.begin(), name.end());
-    block.push_back(static_cast<uint8_t>(value.size()));
-    block.insert(block.end(), value.begin(), value.end());
+    WriteLiteral(block, "sec-webtransport-http3-draft", "draft02");
+    return Frame(HeadersFrame, block);
+}
+
+Bytes ConnectRequest(const std::string &authority, const std::string &path,
+                     const std::string &origin)
+{
+    Bytes block{0, 0};
+    block.push_back(0xc0 | 15); // Static index 15: :method=CONNECT.
+    block.push_back(0xc0 | 23); // Static index 23: :scheme=https.
+    WriteNameRef(block, 0, authority);
+    WriteNameRef(block, 1, path);
+    WriteLiteral(block, ":protocol", "webtransport");
+    if (!origin.empty())
+        WriteNameRef(block, 90, origin); // Static index 90: origin.
+    // draft-02 server compatibility.
+    WriteLiteral(block, "sec-webtransport-http3-draft02", "1");
     return Frame(HeadersFrame, block);
 }
 

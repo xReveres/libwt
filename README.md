@@ -1,10 +1,10 @@
 # libwt
 
-A C++17 WebTransport server library for Linux, built on MsQuic, with
+A C++17 WebTransport server and client library for Linux, built on MsQuic, with
 optional Node.js bindings and TypeScript declarations.
 
-libwt accepts WebTransport sessions over QUIC/HTTP/3 and exchanges unreliable
-datagrams and reliable streams with clients. Applications supply TLS credentials and admission rules,
+libwt accepts WebTransport sessions over QUIC/HTTP/3 as a server, or opens them as a
+client, and exchanges unreliable datagrams and reliable streams with the peer. Applications supply TLS credentials and admission rules,
 then handle each accepted session through the C++ callback API or Node.js events.
 
 ## Features
@@ -13,13 +13,14 @@ then handle each accepted session through the C++ callback API or Node.js events
 - Bidirectional streams (client- or server-opened) and unidirectional streams (server-opened send-only, client-opened receive-only) on the same session, with bounded per-stream send queues, flow-controlled receive, and per-stream statistics.
 - Request metadata and admission checks before a session is exposed to the application.
 - One accepted WebTransport session per QUIC connection.
+- Native `Client` for one WebTransport session per QUIC connection, with a certificate callback that can replace trust-store validation (for example, SHA-256 pinning).
 - TLS certificate rotation for new connections while existing sessions remain open.
 - Server and session counters, live transport statistics, and structured error logs.
 - Bounded native send queues and bounded Node.js event queues.
 - CMake integration through `libwt::wt`, including installation and package discovery.
 - Native, Node.js, and browser examples; protocol and interoperability tests.
 
-The implementation is **server-only** and does not provide a general HTTP/3 web
+The native library provides WebTransport **server and client** endpoints and does not provide a general HTTP/3 web
 server. Streams are byte streams without message boundaries; applications frame
 messages themselves (see the [C++ API guide](docs/api.md#streams)). Linux is the only
 platform accepted by the build. The protocol implementation includes draft-02
@@ -73,7 +74,32 @@ config.on_session = [](const libwt::SessionPtr &session) {
 This is the configuration portion of an echo server. The [C++ API guide](docs/api.md)
 provides a complete program, lifecycle rules, and return-value semantics.
 
-The local Node.js binding exposes `Server` and `Session`:
+To open a session from C++, include `<libwt/Client.hpp>`. `Connect` returns at once, and the
+result arrives in `on_session` or `on_failure`:
+
+```cpp
+libwt::ClientConfig config;
+config.url = "https://127.0.0.1:4433/echo";
+config.verify_certificate = [](const uint8_t *der, size_t size) {
+    return IsPinnedCertificate(der, size); // Application-defined, for example a SHA-256 pin.
+};
+config.on_failure = [](const std::string &reason) { std::cerr << reason << '\n'; };
+config.on_session = [](const libwt::SessionPtr &session) {
+    const std::string text = "ping";
+    session->SendDatagram(text.data(), text.size());
+    if (auto stream = session->OpenBidirectionalStream())
+        stream->Send(text.data(), text.size(), true); // Bidirectional; fin ends our send side.
+};
+libwt::Client client(config);
+std::string error;
+if (!client.Connect(error))
+    std::cerr << error << '\n';
+```
+
+Call `client.Close()` when finished. The [C++ API guide](docs/api.md#client-configuration)
+covers the fields and return values.
+
+The local Node.js binding exposes `Server` and `Session` (server only):
 
 ```js
 const { Server } = require('./bindings/node');

@@ -88,12 +88,15 @@ endif()
 add_library(
     wt
     ${LIBWT_LIBRARY_TYPE}
-    src/Server.cpp
-    src/Connection.cpp
-    src/Http3Protocol.cpp
-    src/Http3Utils.cpp
-    src/QpackUtils.cpp
-    src/Stream.cpp)
+    src/Common/Connection.cpp
+    src/Common/Endpoint.cpp
+    src/Common/Http3Protocol.cpp
+    src/Common/Http3Utils.cpp
+    src/Common/QpackUtils.cpp
+    src/Common/Stream.cpp
+    src/Server/Admission.cpp
+    src/Server/Server.cpp
+    src/Client/Client.cpp)
 add_library(libwt::wt ALIAS wt)
 set_target_properties(
     wt
@@ -104,6 +107,7 @@ set_target_properties(
 target_compile_features(wt PUBLIC cxx_std_17)
 target_include_directories(wt PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
                                      "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
+target_include_directories(wt PRIVATE src/Common)
 if(msquic_SOURCE_DIR)
     target_include_directories(wt SYSTEM PRIVATE "${msquic_SOURCE_DIR}/src/inc")
 endif()
@@ -141,7 +145,7 @@ target_compile_options(wt PRIVATE -Wall -Wextra -Wpedantic)
 if(LIBWT_BUILD_TESTS)
     enable_testing()
     add_executable(wt_protocol_tests tests/ProtocolTests.cpp)
-    target_include_directories(wt_protocol_tests PRIVATE src)
+    target_include_directories(wt_protocol_tests PRIVATE src/Common)
     target_link_libraries(wt_protocol_tests PRIVATE libwt::wt)
     add_test(NAME protocol COMMAND wt_protocol_tests)
     add_executable(wt_lifecycle_tests tests/LifecycleTests.cpp)
@@ -152,13 +156,16 @@ if(LIBWT_BUILD_TESTS)
     add_executable(wt_stream_server tests/StreamServer.cpp)
     target_link_libraries(wt_stream_server PRIVATE libwt::wt)
     add_executable(wt_publication_tests tests/PublicationFailureTests.cpp)
-    target_include_directories(wt_publication_tests PRIVATE src)
+    target_include_directories(wt_publication_tests PRIVATE src/Common src/Server)
     if(msquic_SOURCE_DIR)
         target_include_directories(wt_publication_tests SYSTEM
                                    PRIVATE "${msquic_SOURCE_DIR}/src/inc")
     endif()
     target_link_libraries(wt_publication_tests PRIVATE libwt::wt msquic)
     add_test(NAME publication_failure COMMAND wt_publication_tests)
+    add_executable(wt_client_tests tests/ClientTests.cpp)
+    target_link_libraries(wt_client_tests PRIVATE libwt::wt)
+    add_test(NAME client COMMAND wt_client_tests)
 endif()
 if(LIBWT_BUILD_EXAMPLES OR LIBWT_BUILD_TESTS)
     add_executable(wt_echo examples/echo.cpp)

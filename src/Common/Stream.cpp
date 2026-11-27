@@ -1,4 +1,4 @@
-#include "ServerImpl.hpp"
+#include "Endpoint.hpp"
 
 namespace libwt
 {
@@ -55,7 +55,7 @@ StreamSendResult Stream::Send(const void *data, size_t size, bool fin)
             try
             {
                 auto begin = static_cast<const uint8_t *>(data);
-                auto buffer = std::make_unique<Server::Impl::SendBuffer>(
+                auto buffer = std::make_unique<detail::Endpoint::SendBuffer>(
                     size ? Bytes(begin, begin + size) : Bytes{});
                 buffer->stream = impl_;
                 buffer->app_bytes = size;

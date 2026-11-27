@@ -78,6 +78,14 @@ int Header(void *context, lsxpack_header *header)
                 d.headers.authority = value;
             else if (name == ":path")
                 d.headers.path = value;
+            else if (name == ":status")
+            {
+                if (value.size() != 3 || value.find_first_not_of("0123456789") != std::string::npos)
+                    return -1;
+                d.headers.status = static_cast<unsigned>(std::stoi(value));
+                if (d.headers.status < 100 || d.headers.status > 599)
+                    return -1;
+            }
             else
                 return -1;
         }
@@ -105,25 +113,43 @@ int Header(void *context, lsxpack_header *header)
 void Unblocked(void *)
 {
 }
-} // namespace
 
-bool DecodeConnectHeaders(const uint8_t *data, size_t size, uint64_t stream_id,
-                          ConnectHeaders &headers)
+bool Decode(const uint8_t *data, size_t size, uint64_t stream_id, Decoder &decoder)
 {
     if (size < 2 || size > MaxHeadersBytes)
         return false;
     static const lsqpack_dec_hset_if callbacks{Unblocked, Prepare, Header};
-    Decoder decoder;
     // Advertise zero capacity: no dynamic state, blocked header blocks or ACKs.
     lsqpack_dec_init(&decoder.decoder, nullptr, 0, 0, &callbacks, lsqpack_dec_opts(0));
     const uint8_t *cursor = data;
     const auto result = lsqpack_dec_header_in(&decoder.decoder, &decoder, stream_id, size, &cursor,
                                               size, nullptr, nullptr);
-    if (result != LQRHS_DONE || cursor != data + size)
+    return result == LQRHS_DONE && cursor == data + size;
+}
+} // namespace
+
+bool DecodeConnectHeaders(const uint8_t *data, size_t size, uint64_t stream_id,
+                          ConnectHeaders &headers)
+{
+    Decoder decoder;
+    if (!Decode(data, size, stream_id, decoder) || decoder.pseudo.count(":status"))
         return false;
     headers = std::move(decoder.headers);
     return headers.method == "CONNECT" && headers.protocol == "webtransport" &&
            headers.scheme == "https" && !headers.authority.empty() && !headers.path.empty() &&
            headers.path[0] == '/';
+}
+
+bool DecodeResponseHeaders(const uint8_t *data, size_t size, uint64_t stream_id,
+                           ConnectHeaders &headers)
+{
+    Decoder decoder;
+    if (!Decode(data, size, stream_id, decoder) || !decoder.pseudo.count(":status"))
+        return false;
+    for (const char *name : {":method", ":scheme", ":protocol", ":authority", ":path"})
+        if (decoder.pseudo.count(name))
+            return false;
+    headers = std::move(decoder.headers);
+    return true;
 }
 } // namespace libwt::detail

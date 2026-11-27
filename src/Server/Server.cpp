@@ -1,54 +1,16 @@
 #include "ServerImpl.hpp"
-#include <algorithm>
 #include <arpa/inet.h>
 
 namespace libwt
 {
 using namespace detail;
 
-void Server::Impl::Log(LogLevel level, std::string_view message, std::optional<uint64_t> session_id,
-                       std::optional<uint64_t> error_code) noexcept
-{
-    if (!config.on_log)
-        return;
-    try
-    {
-        LogRecord record{level, std::string(message), session_id};
-        if (error_code)
-            record.message += ": " + std::to_string(*error_code);
-        config.on_log(record);
-    }
-    catch (...)
-    {
-        ++counters->callback_errors;
-    }
-}
-
 HQUIC Server::Impl::CreateConfiguration(const std::string &cert, const std::string &key,
                                         std::string &error)
 {
-    QUIC_SETTINGS settings{};
-    settings.IdleTimeoutMs = config.idle_timeout_ms;
-    settings.IsSet.IdleTimeoutMs = TRUE;
-    settings.HandshakeIdleTimeoutMs = config.handshake_timeout_ms;
-    settings.IsSet.HandshakeIdleTimeoutMs = TRUE;
-    // One CONNECT stream; three HTTP/3 control/QPACK streams.
-    settings.PeerBidiStreamCount =
-        static_cast<uint16_t>(std::min(65535u, config.max_incoming_bidirectional_streams + 1u));
-    settings.IsSet.PeerBidiStreamCount = TRUE;
-    settings.PeerUnidiStreamCount =
-        static_cast<uint16_t>(std::min(65535u, config.max_incoming_unidirectional_streams + 3u));
-    settings.IsSet.PeerUnidiStreamCount = TRUE;
-    settings.DatagramReceiveEnabled = TRUE;
-    settings.IsSet.DatagramReceiveEnabled = TRUE;
-    settings.MigrationEnabled = FALSE;
-    settings.IsSet.MigrationEnabled = TRUE;
+    auto settings = Settings();
     settings.ServerResumptionLevel = QUIC_SERVER_NO_RESUME;
     settings.IsSet.ServerResumptionLevel = TRUE;
-    settings.ConnFlowControlWindow = ConnectionFlowControlWindowBytes;
-    settings.IsSet.ConnFlowControlWindow = TRUE;
-    settings.StreamRecvWindowDefault = StreamReceiveWindowBytes;
-    settings.IsSet.StreamRecvWindowDefault = TRUE;
     QUIC_BUFFER alpn{2, reinterpret_cast<uint8_t *>(const_cast<char *>("h3"))};
     HQUIC candidate = nullptr;
     auto status = api->ConfigurationOpen(registration, &alpn, 1, &settings, sizeof(settings),
@@ -129,34 +91,7 @@ void Server::Impl::Stop()
         api->ListenerClose(listener);
         listener = nullptr;
     }
-    std::vector<std::shared_ptr<Connection>> active;
-    {
-        std::lock_guard<std::mutex> lock(connections_mutex);
-        for (auto &entry : connections)
-            active.push_back(entry.second);
-    }
-    for (auto &connection : active)
-        connection->Shutdown(H3NoError);
-    {
-        std::unique_lock<std::mutex> lock(connections_mutex);
-        connections_changed.wait(lock, [this] { return connections.empty(); });
-    }
-    active.clear();
-    if (configuration)
-    {
-        api->ConfigurationClose(configuration);
-        configuration = nullptr;
-    }
-    if (registration)
-    {
-        api->RegistrationClose(registration);
-        registration = nullptr;
-    }
-    if (api)
-    {
-        MsQuicClose(api);
-        api = nullptr;
-    }
+    Close();
 }
 Server::Server(ServerConfig config) : impl_(std::make_unique<Impl>(std::move(config)))
 {
@@ -198,27 +133,16 @@ bool Server::Start(std::string &error)
         s.Log(LogLevel::Error, error);
         return false;
     }
-    auto status = MsQuicOpen2(&s.api);
-    if (QUIC_FAILED(status))
-    {
-        error = "MsQuicOpen2 failed: " + std::to_string(status);
-        s.Log(LogLevel::Error, error);
-        return false;
-    }
-    QUIC_REGISTRATION_CONFIG registration{"libwt", QUIC_EXECUTION_PROFILE_LOW_LATENCY};
-    status = s.api->RegistrationOpen(&registration, &s.registration);
-    if (QUIC_SUCCEEDED(status))
+    if (s.Open(error))
         s.configuration =
             s.CreateConfiguration(s.config.certificate_file, s.config.private_key_file, error);
-    if (QUIC_FAILED(status) || !s.configuration)
+    if (!s.configuration)
     {
-        if (error.empty())
-            error = "MsQuic registration failed: " + std::to_string(status);
         s.Stop();
         s.Log(LogLevel::Error, error);
         return false;
     }
-    status = s.api->ListenerOpen(s.registration, Impl::ListenerCallback, &s, &s.listener);
+    auto status = s.api->ListenerOpen(s.registration, Impl::ListenerCallback, &s, &s.listener);
     if (QUIC_SUCCEEDED(status))
     {
         {

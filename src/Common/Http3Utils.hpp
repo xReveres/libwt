@@ -68,8 +68,12 @@ constexpr uint64_t WebTransportApplicationErrorLast = 0x52e5ac983162;
 bool ReadVarInt(const uint8_t *data, size_t size, size_t &offset, uint64_t &value);
 void WriteVarInt(Bytes &out, uint64_t value);
 Bytes Frame(uint64_t type, const Bytes &payload);
-Bytes Settings();
+// Clients omit SETTINGS_ENABLE_CONNECT_PROTOCOL.
+Bytes Settings(bool server = true);
 Bytes Response(unsigned status);
+// Complete HEADERS frame for an extended CONNECT (:protocol=webtransport); empty origin is omitted.
+Bytes ConnectRequest(const std::string &authority, const std::string &path,
+                     const std::string &origin);
 // WebTransport stream preamble: signal 0x41 (bidirectional) or stream type 0x54
 // (unidirectional) followed by the session ID; identical in draft-02 and draft-07.
 Bytes StreamHeader(bool bidirectional, uint64_t session_id);
@@ -89,7 +93,11 @@ bool ParseSettings(const uint8_t *data, size_t size, PeerSettings &settings);
 struct ConnectHeaders
 {
     std::string method, scheme, protocol, authority, path, origin;
+    unsigned status = 0;
 };
 bool DecodeConnectHeaders(const uint8_t *data, size_t size, uint64_t stream_id,
                           ConnectHeaders &headers);
+// Decodes a response field section; requires :status and rejects request pseudo-headers.
+bool DecodeResponseHeaders(const uint8_t *data, size_t size, uint64_t stream_id,
+                           ConnectHeaders &headers);
 } // namespace libwt::detail

@@ -1,5 +1,5 @@
 #pragma once
-#include <libwt/Server.hpp>
+#include <libwt/Session.hpp>
 #include "Http3Utils.hpp"
 #include "Statistics.hpp"
 #include <msquic.h>
@@ -66,7 +66,12 @@ struct Stream::Impl
     }
 };
 
-struct Server::Impl
+// State and HTTP/3 handling shared by Server::Impl and Client::Impl. A Connection runs
+// either role; the role-specific steps (CONNECT admission, CONNECT request/response)
+// live in src/Server and src/Client.
+namespace detail
+{
+struct Endpoint
 {
     struct Connection;
     struct Stream
@@ -102,7 +107,7 @@ struct Server::Impl
 
     struct Connection : std::enable_shared_from_this<Connection>
     {
-        Impl &owner;
+        Endpoint &owner;
         HQUIC handle;
         std::mutex send_mutex;
         bool closing = false;
@@ -121,7 +126,13 @@ struct Server::Impl
         bool session_published = false;
         uint64_t session_stream_id = 0;
         Request request;
-        Connection(Impl &server, HQUIC quic) : owner(server), handle(quic) {}
+        const bool client;
+        std::string failure; // Client: why the connection ended without a session.
+        std::string authority, path, origin; // Client: the CONNECT request to send.
+        Connection(Endpoint &endpoint, HQUIC quic, bool is_client = false)
+            : owner(endpoint), handle(quic), client(is_client)
+        {
+        }
 
         bool ShutdownLocked(uint64_t error);
         void Shutdown(uint64_t error);
@@ -142,7 +153,14 @@ struct Server::Impl
         void Emit(const StreamPtr &app, StreamEvent event);
         bool StartControl();
         void Reject(Stream &stream, unsigned status);
-        void TryOpen(Stream &stream);
+        SessionPtr NewSession(Request request);
+        bool Activate(Stream &stream, const SessionPtr &opened);
+        void Publish(const SessionPtr &opened);
+        void TryOpen(Stream &stream);         // Server: admission of a CONNECT request.
+        bool SendConnect();                   // Client: opens the CONNECT stream.
+        void OnResponse(Stream &stream);      // Client: the CONNECT response.
+        QUIC_STATUS OnCertificate(QUIC_CONNECTION_EVENT &event); // Client.
+        void Fail(std::string reason);        // Client: record a failure and shut down.
         bool Capsules(Stream &stream, const uint8_t *data, size_t size);
         void Process(Stream &stream);
         QUIC_STATUS OnStream(Stream &stream, QUIC_STREAM_EVENT &event);
@@ -152,25 +170,32 @@ struct Server::Impl
     };
 
     std::shared_ptr<detail::ServerCounters> counters = std::make_shared<detail::ServerCounters>();
-    ServerConfig config;
     const QUIC_API_TABLE *api = nullptr;
     HQUIC registration = nullptr;
     HQUIC configuration = nullptr;
-    HQUIC listener = nullptr;
     std::mutex configuration_mutex;
     std::mutex connections_mutex;
     std::condition_variable connections_changed;
     std::unordered_map<HQUIC, std::shared_ptr<Connection>> connections;
     std::atomic<uint64_t> next_session{0};
-    bool accepting = false;
 
-    explicit Impl(ServerConfig value) : config(std::move(value)) {}
+    virtual ~Endpoint() = default;
+    virtual const EndpointConfig &Config() const = 0;
+    // Server: the on_request admission callback. Client: unused.
+    virtual bool Admit(const Request &) { return false; }
+    // Client: verify_certificate, or false without one.
+    virtual bool VerifyCertificate(const uint8_t *, size_t) { return false; }
+    // Client: the connection ended without publishing a session.
+    virtual void OnFailure(const std::string &) {}
 
     void Log(LogLevel level, std::string_view message, std::optional<uint64_t> session_id = {},
              std::optional<uint64_t> error_code = {}) noexcept;
-
-    HQUIC CreateConfiguration(const std::string &cert, const std::string &key, std::string &error);
-    static QUIC_STATUS QUIC_API ListenerCallback(HQUIC, void *context, QUIC_LISTENER_EVENT *event);
-    void Stop();
+    // MsQuic settings common to both roles; peer stream limits derive from Config().
+    QUIC_SETTINGS Settings() const;
+    // MsQuicOpen2 + RegistrationOpen.
+    bool Open(std::string &error);
+    // Shuts down every connection, waits for their callbacks, then releases MsQuic.
+    void Close();
 };
+} // namespace detail
 } // namespace libwt

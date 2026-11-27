@@ -1,0 +1,574 @@
+// In-process tests for libwt::Client against libwt::Server on 127.0.0.1.
+// Plain main, no framework: every expectation waits with a timeout; prints only failures.
+#include <libwt/Client.hpp>
+#include <libwt/Server.hpp>
+#include <arpa/inet.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iterator>
+#include <memory>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace
+{
+using namespace libwt;
+using Clock = std::chrono::steady_clock;
+
+#define CHECK(cond)                                                                                \
+    do                                                                                             \
+    {                                                                                              \
+        if (!(cond))                                                                               \
+        {                                                                                          \
+            std::fprintf(stderr, "  check failed at line %d: %s\n", __LINE__, #cond);              \
+            return false;                                                                          \
+        }                                                                                          \
+    } while (0)
+
+constexpr int kWaitMs = 5000;
+
+std::string g_dir, g_cert, g_key, g_cert_der;
+
+bool Run(const std::string &command)
+{
+    return std::system((command + " >/dev/null 2>&1").c_str()) == 0;
+}
+
+std::string ReadFile(const std::string &path)
+{
+    std::ifstream in(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+
+bool MakeCertificate()
+{
+    char pattern[] = "/tmp/libwt-client-tests-XXXXXX";
+    if (!mkdtemp(pattern))
+        return false;
+    g_dir = pattern;
+    g_cert = g_dir + "/cert.pem";
+    g_key = g_dir + "/key.pem";
+    g_cert_der = g_dir + "/cert.der";
+    return Run("openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 "
+               "-subj /CN=localhost -addext subjectAltName=DNS:localhost,IP:127.0.0.1 -keyout " +
+               g_key + " -out " + g_cert) &&
+           Run("openssl x509 -in " + g_cert + " -outform der -out " + g_cert_der);
+}
+
+uint16_t FreePort()
+{
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0)
+        return 0;
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    uint16_t port = 0;
+    socklen_t len = sizeof addr;
+    if (bind(fd, reinterpret_cast<sockaddr *>(&addr), sizeof addr) == 0 &&
+        getsockname(fd, reinterpret_cast<sockaddr *>(&addr), &len) == 0)
+        port = ntohs(addr.sin_port);
+    close(fd);
+    return port;
+}
+
+struct StreamRec
+{
+    bool local = false;
+    bool bidi = false;
+    std::string data;
+    bool finished = false;
+    bool closed = false;
+};
+
+// Shared observation state; always accessed under m.
+struct Events
+{
+    std::mutex m;
+    std::condition_variable cv;
+    int c_session = 0, c_close = 0, c_fail = 0;
+    int s_session = 0, s_close = 0, s_request = 0;
+    std::string fail_reason;
+    SessionPtr client_session, server_session;
+    Request server_request;
+    std::vector<std::string> client_datagrams;
+    std::vector<std::shared_ptr<StreamRec>> client_streams; // Peer-opened, seen by the client.
+    std::string server_bidi_received;                        // Data the server got on its own bidi.
+    std::string server_stream_data;                          // Data on client-opened bidi (server).
+};
+
+template <class P> bool WaitUntil(Events &e, P pred, int ms = kWaitMs)
+{
+    std::unique_lock<std::mutex> lock(e.m);
+    return e.cv.wait_for(lock, std::chrono::milliseconds(ms), pred);
+}
+
+template <class F> void Update(Events &e, F f)
+{
+    {
+        std::lock_guard<std::mutex> lock(e.m);
+        f();
+    }
+    e.cv.notify_all();
+}
+
+struct Fixture
+{
+    Events ev;
+    std::atomic<bool> accept{true};
+    uint16_t port = 0;
+    std::unique_ptr<Server> server;
+    std::unique_ptr<Client> client;
+
+    ~Fixture()
+    {
+        client.reset();
+        if (server)
+            server->Stop();
+        server.reset();
+    }
+
+    bool StartServer()
+    {
+        port = FreePort();
+        if (!port)
+            return false;
+        ServerConfig c;
+        c.bind_address = "127.0.0.1";
+        c.port = port;
+        c.certificate_file = g_cert;
+        c.private_key_file = g_key;
+        Events *e = &ev;
+        c.on_request = [this, e](const Request &r) {
+            Update(*e, [&] {
+                e->server_request = r;
+                ++e->s_request;
+            });
+            return accept.load();
+        };
+        c.on_session = [e](const SessionPtr &s) {
+            s->SetDatagramHandler([](Session &self, const uint8_t *d, size_t n) { self.SendDatagram(d, n); });
+            s->SetStreamHandler([e](Session &, const StreamPtr &st) {
+                if (st->IsBidirectional())
+                    st->SetDataHandler([e](Stream &x, const uint8_t *d, size_t n) {
+                        Update(*e, [&] { e->server_stream_data.append(reinterpret_cast<const char *>(d), n); });
+                        x.Send(d, n);
+                    });
+                else
+                    st->SetDataHandler([](Stream &, const uint8_t *, size_t) {});
+                st->SetEventHandler([](Stream &x, const StreamEvent &ev2) {
+                    if (ev2.type == StreamEventType::Finished && x.IsBidirectional())
+                        x.Finish();
+                });
+            });
+            Update(*e, [&] {
+                e->server_session = s;
+                ++e->s_session;
+            });
+        };
+        c.on_close = [e](const SessionPtr &) { Update(*e, [&] { ++e->s_close; }); };
+        server = std::make_unique<Server>(std::move(c));
+        std::string err;
+        if (!server->Start(err))
+        {
+            std::fprintf(stderr, "  server start failed: %s\n", err.c_str());
+            return false;
+        }
+        return true;
+    }
+
+    std::string Url(const std::string &path = "/chat/room") const
+    {
+        return "https://127.0.0.1:" + std::to_string(port) + path;
+    }
+
+    // Client config with recording callbacks and a verify_certificate that accepts anything
+    // unless trust_system is set.
+    ClientConfig MakeConfig(uint16_t to_port, bool trust_system = false)
+    {
+        ClientConfig c;
+        c.url = "https://127.0.0.1:" + std::to_string(to_port) + "/chat/room";
+        c.origin = "https://example.test";
+        if (!trust_system)
+            c.verify_certificate = [](const uint8_t *, size_t) { return true; };
+        Events *e = &ev;
+        c.on_session = [e](const SessionPtr &s) {
+            s->SetDatagramHandler([e](Session &, const uint8_t *d, size_t n) {
+                Update(*e, [&] { e->client_datagrams.emplace_back(reinterpret_cast<const char *>(d), n); });
+            });
+            s->SetStreamHandler([e](Session &, const StreamPtr &st) {
+                auto rec = std::make_shared<StreamRec>();
+                rec->local = st->IsLocal();
+                rec->bidi = st->IsBidirectional();
+                Update(*e, [&] { e->client_streams.push_back(rec); });
+                st->SetDataHandler([e, rec](Stream &x, const uint8_t *d, size_t n) {
+                    Update(*e, [&] { rec->data.append(reinterpret_cast<const char *>(d), n); });
+                    if (x.IsBidirectional())
+                        x.Send("reply", 5, true);
+                });
+                st->SetEventHandler([e, rec](Stream &, const StreamEvent &ev2) {
+                    Update(*e, [&] {
+                        if (ev2.type == StreamEventType::Finished)
+                            rec->finished = true;
+                        if (ev2.type == StreamEventType::Closed)
+                            rec->closed = true;
+                    });
+                });
+            });
+            Update(*e, [&] {
+                e->client_session = s;
+                ++e->c_session;
+            });
+        };
+        c.on_close = [e](const SessionPtr &) { Update(*e, [&] { ++e->c_close; }); };
+        c.on_failure = [e](const std::string &reason) {
+            Update(*e, [&] {
+                ++e->c_fail;
+                e->fail_reason = reason;
+            });
+        };
+        return c;
+    }
+
+    bool Connect(ClientConfig c)
+    {
+        client = std::make_unique<Client>(std::move(c));
+        std::string err;
+        if (!client->Connect(err))
+        {
+            std::fprintf(stderr, "  Connect failed: %s\n", err.c_str());
+            return false;
+        }
+        return true;
+    }
+
+    // Starts the server, connects a client and waits until both sides have the session.
+    bool Up()
+    {
+        if (!StartServer() || !Connect(MakeConfig(port)))
+            return false;
+        return WaitUntil(ev, [&] { return ev.c_session == 1 && ev.s_session == 1; });
+    }
+};
+
+bool TestConnect()
+{
+    Fixture f;
+    CHECK(f.StartServer());
+    CHECK(f.Connect(f.MakeConfig(f.port)));
+    CHECK(WaitUntil(f.ev, [&] { return f.ev.c_session == 1 && f.ev.s_session == 1; }));
+    std::lock_guard<std::mutex> lock(f.ev.m);
+    const std::string authority = "127.0.0.1:" + std::to_string(f.port);
+    const Request &cr = f.ev.client_session->GetRequest();
+    CHECK(cr.authority == authority);
+    CHECK(cr.path == "/chat/room");
+    CHECK(cr.origin == "https://example.test");
+    CHECK(f.ev.server_request.path == "/chat/room");
+    CHECK(f.ev.server_request.origin == "https://example.test");
+    CHECK(f.ev.server_request.authority == authority);
+    const Request &sr = f.ev.server_session->GetRequest();
+    CHECK(sr.path == "/chat/room");
+    CHECK(sr.origin == "https://example.test");
+    CHECK(f.ev.c_fail == 0);
+    return true;
+}
+
+bool TestDatagramEcho()
+{
+    Fixture f;
+    CHECK(f.Up());
+    SessionPtr s;
+    {
+        std::lock_guard<std::mutex> lock(f.ev.m);
+        s = f.ev.client_session;
+    }
+    // Datagrams are unreliable: retry a few times, accept the first echo.
+    bool got = false;
+    for (int i = 0; i < 5 && !got; ++i)
+    {
+        CHECK(s->SendDatagram("ping", 4));
+        got = WaitUntil(f.ev, [&] { return !f.ev.client_datagrams.empty(); }, 1000);
+    }
+    CHECK(got);
+    std::lock_guard<std::mutex> lock(f.ev.m);
+    CHECK(f.ev.client_datagrams[0] == "ping");
+    return true;
+}
+
+bool TestClientBidiStream()
+{
+    Fixture f;
+    CHECK(f.Up());
+    SessionPtr s;
+    {
+        std::lock_guard<std::mutex> lock(f.ev.m);
+        s = f.ev.client_session;
+    }
+    auto rec = std::make_shared<StreamRec>();
+    Events *e = &f.ev;
+    StreamPtr st = s->OpenBidirectionalStream();
+    CHECK(st);
+    CHECK(st->IsLocal());
+    CHECK(st->IsBidirectional());
+    st->SetDataHandler([e, rec](Stream &, const uint8_t *d, size_t n) {
+        Update(*e, [&] { rec->data.append(reinterpret_cast<const char *>(d), n); });
+    });
+    st->SetEventHandler([e, rec](Stream &, const StreamEvent &ev) {
+        Update(*e, [&] {
+            if (ev.type == StreamEventType::Finished)
+                rec->finished = true;
+        });
+    });
+    CHECK(st->Send("hello", 5, true) == DatagramResult::Accepted);
+    CHECK(WaitUntil(f.ev, [&] { return rec->finished; }));
+    std::lock_guard<std::mutex> lock(f.ev.m);
+    CHECK(rec->data == "hello");
+    CHECK(f.ev.server_stream_data == "hello");
+    return true;
+}
+
+bool TestServerOpenedStreams()
+{
+    Fixture f;
+    CHECK(f.Up());
+    SessionPtr ss;
+    {
+        std::lock_guard<std::mutex> lock(f.ev.m);
+        ss = f.ev.server_session;
+    }
+    Events *e = &f.ev;
+    StreamPtr uni = ss->OpenUnidirectionalStream();
+    CHECK(uni);
+    CHECK(uni->Send("uni-data", 8, true) == DatagramResult::Accepted);
+    StreamPtr bidi = ss->OpenBidirectionalStream();
+    CHECK(bidi);
+    bidi->SetDataHandler([e](Stream &, const uint8_t *d, size_t n) {
+        Update(*e, [&] { e->server_bidi_received.append(reinterpret_cast<const char *>(d), n); });
+    });
+    CHECK(bidi->Send("bidi-data", 9) == DatagramResult::Accepted);
+    CHECK(WaitUntil(f.ev, [&] {
+        if (f.ev.client_streams.size() != 2)
+            return false;
+        for (auto &r : f.ev.client_streams)
+            if (r->data.size() < (r->bidi ? 9u : 8u))
+                return false;
+        return true;
+    }));
+    CHECK(WaitUntil(f.ev, [&] { return f.ev.server_bidi_received == "reply"; }));
+    std::lock_guard<std::mutex> lock(f.ev.m);
+    int unis = 0, bidis = 0;
+    for (auto &r : f.ev.client_streams)
+    {
+        CHECK(!r->local);
+        if (r->bidi)
+        {
+            ++bidis;
+            CHECK(r->data == "bidi-data");
+        }
+        else
+        {
+            ++unis;
+            CHECK(r->data == "uni-data");
+        }
+    }
+    CHECK(unis == 1 && bidis == 1);
+    return true;
+}
+
+bool TestClose()
+{
+    {
+        Fixture f;
+        CHECK(f.Up());
+        f.client->Close();
+        CHECK(WaitUntil(f.ev, [&] { return f.ev.c_close == 1 && f.ev.s_close == 1; }));
+    }
+    {
+        Fixture f;
+        CHECK(f.Up());
+        SessionPtr ss;
+        {
+            std::lock_guard<std::mutex> lock(f.ev.m);
+            ss = f.ev.server_session;
+        }
+        ss->Close();
+        CHECK(WaitUntil(f.ev, [&] { return f.ev.c_close == 1 && f.ev.s_close == 1; }));
+    }
+    return true;
+}
+
+bool TestReject()
+{
+    Fixture f;
+    f.accept = false;
+    CHECK(f.StartServer());
+    CHECK(f.Connect(f.MakeConfig(f.port)));
+    CHECK(WaitUntil(f.ev, [&] { return f.ev.c_fail >= 1; }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    std::lock_guard<std::mutex> lock(f.ev.m);
+    CHECK(f.ev.fail_reason.find("403") != std::string::npos);
+    CHECK(f.ev.c_fail == 1);
+    CHECK(f.ev.c_session == 0 && f.ev.c_close == 0);
+    CHECK(f.ev.s_session == 0);
+    return true;
+}
+
+bool TestVerifyCertificate()
+{
+    const std::string expected = ReadFile(g_cert_der);
+    CHECK(!expected.empty());
+    {
+        Fixture f;
+        CHECK(f.StartServer());
+        std::mutex m;
+        std::string der;
+        auto cfg = f.MakeConfig(f.port);
+        cfg.verify_certificate = [&](const uint8_t *d, size_t n) {
+            std::lock_guard<std::mutex> lock(m);
+            der.assign(reinterpret_cast<const char *>(d), n);
+            return true;
+        };
+        CHECK(f.Connect(std::move(cfg)));
+        CHECK(WaitUntil(f.ev, [&] { return f.ev.c_session == 1; }));
+        std::lock_guard<std::mutex> lock(m);
+        CHECK(!der.empty());
+        CHECK(der == expected);
+    }
+    {
+        Fixture f;
+        CHECK(f.StartServer());
+        std::atomic<int> calls{0};
+        auto cfg = f.MakeConfig(f.port);
+        cfg.verify_certificate = [&](const uint8_t *, size_t) {
+            ++calls;
+            return false;
+        };
+        CHECK(f.Connect(std::move(cfg)));
+        CHECK(WaitUntil(f.ev, [&] { return f.ev.c_fail >= 1; }));
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        std::lock_guard<std::mutex> lock(f.ev.m);
+        CHECK(calls >= 1);
+        CHECK(f.ev.c_session == 0 && f.ev.c_close == 0 && f.ev.s_session == 0);
+    }
+    return true;
+}
+
+bool TestSystemTrustFails()
+{
+    Fixture f;
+    CHECK(f.StartServer());
+    CHECK(f.Connect(f.MakeConfig(f.port, true)));
+    CHECK(WaitUntil(f.ev, [&] { return f.ev.c_fail >= 1; }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    std::lock_guard<std::mutex> lock(f.ev.m);
+    CHECK(f.ev.c_session == 0 && f.ev.c_close == 0);
+    return true;
+}
+
+bool TestHandshakeTimeout()
+{
+    Fixture f;
+    uint16_t dead = FreePort();
+    CHECK(dead);
+    auto cfg = f.MakeConfig(dead);
+    cfg.handshake_timeout_ms = 500;
+    const auto start = Clock::now();
+    CHECK(f.Connect(std::move(cfg)));
+    CHECK(WaitUntil(f.ev, [&] { return f.ev.c_fail >= 1; }, 8000));
+    CHECK(Clock::now() - start < std::chrono::seconds(5));
+    std::lock_guard<std::mutex> lock(f.ev.m);
+    CHECK(f.ev.c_session == 0 && f.ev.c_close == 0);
+    return true;
+}
+
+bool TestConnectTwiceAndInvalid()
+{
+    Fixture f;
+    CHECK(f.Up());
+    std::string err;
+    CHECK(!f.client->Connect(err));
+    CHECK(!err.empty());
+    f.client->Close();
+    CHECK(WaitUntil(f.ev, [&] { return f.ev.c_close == 1 && f.ev.s_close == 1; }));
+    err.clear();
+    CHECK(f.client->Connect(err));
+    CHECK(WaitUntil(f.ev, [&] { return f.ev.c_session == 2 && f.ev.s_session == 2; }));
+    {
+        std::lock_guard<std::mutex> lock(f.ev.m);
+        CHECK(f.ev.c_fail == 0);
+    }
+
+    for (const char *url : {"http://x/", "https:///p", "https://host:99999/"})
+    {
+        ClientConfig cfg = f.MakeConfig(f.port);
+        cfg.url = url;
+        Client bad(std::move(cfg));
+        std::string e2;
+        if (bad.Connect(e2))
+        {
+            std::fprintf(stderr, "  Connect accepted invalid url %s\n", url);
+            return false;
+        }
+        CHECK(!e2.empty());
+    }
+    return true;
+}
+
+bool TestDestroyWhileOpen()
+{
+    Fixture f;
+    CHECK(f.Up());
+    f.client.reset();
+    CHECK(WaitUntil(f.ev, [&] { return f.ev.s_close == 1; }));
+    return true;
+}
+} // namespace
+
+int main()
+{
+    if (!MakeCertificate())
+    {
+        std::fprintf(stderr, "cannot generate certificate (is openssl installed?)\n");
+        return EXIT_FAILURE;
+    }
+    struct Test
+    {
+        const char *name;
+        bool (*fn)();
+    };
+    const Test tests[] = {
+        {"connect", TestConnect},
+        {"datagram echo", TestDatagramEcho},
+        {"client bidi stream", TestClientBidiStream},
+        {"server-opened streams", TestServerOpenedStreams},
+        {"close", TestClose},
+        {"reject 403", TestReject},
+        {"verify_certificate", TestVerifyCertificate},
+        {"system trust fails", TestSystemTrustFails},
+        {"handshake timeout", TestHandshakeTimeout},
+        {"connect twice / invalid url", TestConnectTwiceAndInvalid},
+        {"destroy while open", TestDestroyWhileOpen},
+    };
+    int failed = 0;
+    for (const Test &t : tests)
+        if (!t.fn())
+        {
+            std::fprintf(stderr, "FAILED: %s\n", t.name);
+            ++failed;
+        }
+    std::error_code ec;
+    std::filesystem::remove_all(g_dir, ec);
+    return failed ? EXIT_FAILURE : EXIT_SUCCESS;
+}
