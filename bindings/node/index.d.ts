@@ -13,21 +13,38 @@ export interface LogRecord {
   message: string;
   sessionId?: bigint;
 }
-export interface Config {
-  bindAddress?: string;
-  port?: number;
-  certificateFile?: string;
-  privateKeyFile?: string;
+/** Settings shared by Server and Client. */
+export interface EndpointConfig {
   idleTimeoutMs?: number;
   handshakeTimeoutMs?: number;
-  maxConnections?: number;
   maxPendingDatagrams?: number;
   maxIncomingBidirectionalStreams?: number;
   maxIncomingUnidirectionalStreams?: number;
   streamSendQueueBytes?: number;
+}
+export interface Config extends EndpointConfig {
+  bindAddress?: string;
+  port?: number;
+  certificateFile?: string;
+  privateKeyFile?: string;
+  maxConnections?: number;
   path?: string;
   origin?: string;
   authority?: string;
+}
+export type ServerConfig = Config;
+/** As the browser's WebTransportHash: a SHA-256 of the server's DER certificate. */
+export interface CertificateHash {
+  algorithm: 'sha-256';
+  /** 32 bytes, or 64 hexadecimal characters. */
+  value: ArrayBufferView | ArrayBuffer | string;
+}
+export interface ClientConfig extends EndpointConfig {
+  /** https://host[:port]/path; the port defaults to 443. */
+  url: string;
+  origin?: string;
+  /** When set, the certificate must match one hash; otherwise the system trust store validates. */
+  serverCertificateHashes?: CertificateHash[];
 }
 export interface ServerStatistics {
   connections_accepted: bigint;
@@ -133,11 +150,11 @@ export interface TransportStatistics {
 }
 export class Stream extends EventEmitter {
   private constructor();
-  /** QUIC stream id; null until MsQuic starts a server-opened stream. */
+  /** QUIC stream id; null until MsQuic starts a locally opened stream. */
   readonly id: bigint | null;
   readonly sessionId: bigint;
   readonly bidirectional: boolean;
-  /** True when opened by the server. */
+  /** True when opened by this side (server or client). */
   readonly local: boolean;
   send(data: Buffer, options?: { fin?: boolean }): StreamSendResult;
   finish(): StreamSendResult;
@@ -172,5 +189,19 @@ export class Server extends EventEmitter {
   statistics(): ServerStatistics;
   on(event: 'session', listener: (session: Session) => void): this;
   on(event: 'close', listener: (session: Session) => void): this;
+  on(event: 'log', listener: (record: LogRecord) => void): this;
+}
+export class Client extends EventEmitter {
+  constructor(config: ClientConfig);
+  /** Starts connecting; throws for invalid configuration or a connection in progress or open. */
+  connect(): void;
+  poll(): void;
+  /** Closes the connection; a session that was published emits 'close'. */
+  close(): void;
+  statistics(): ServerStatistics;
+  on(event: 'session', listener: (session: Session) => void): this;
+  on(event: 'close', listener: (session: Session) => void): this;
+  /** The connection ended without a session (handshake, certificate, rejection, close). */
+  on(event: 'failure', listener: (reason: string) => void): this;
   on(event: 'log', listener: (record: LogRecord) => void): this;
 }

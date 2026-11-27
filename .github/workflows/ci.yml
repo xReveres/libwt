@@ -40,7 +40,7 @@ jobs:
       - name: Build Node
         run: cmake --build --preset node -j4
       - name: Node lifecycle and configuration
-        run: node --test bindings/node/test.js
+        run: node --test bindings/node/test.js bindings/node/client.test.js
       - name: Node interoperability
         run: python3 tests/InteropTest.py --server 'node examples/node-echo.js'
       - name: Node session events

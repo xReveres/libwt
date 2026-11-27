@@ -44,6 +44,7 @@ python3 tests/InteropTest.py
 python3 tests/SessionStatisticsTest.py
 python3 tests/ProtocolRuntimeTest.py
 node --test bindings/node/test.js
+node --test bindings/node/client.test.js
 python3 tests/InteropTest.py --server 'node examples/node-echo.js'
 python3 tests/NodeSessionTest.py
 python3 tests/NodeOverflowTest.py
@@ -56,6 +57,7 @@ python3 tests/NodeLifecycleOverflowTest.py
 | `SessionStatisticsTest.py`     | Admission, session isolation, counters, retained handles, callback failures and restart                                          |
 | `ProtocolRuntimeTest.py`       | SETTINGS ordering, fragmented close capsules, critical streams and input limits                                                  |
 | `bindings/node/test.js`        | Configuration validation, lifecycle, timers, bounded logging and listener exceptions                                             |
+| `bindings/node/client.test.js` | Node client: sessions, datagrams, streams both ways, closes, rejection, certificate hashes, validation, reconnect                |
 | `NodeSessionTest.py`           | Session events, metadata, event ordering, retained handles, reentrancy and listener failures                                     |
 | `NodeOverflowTest.py`          | Bounded bridge datagram queue and continued session/close delivery                                                               |
 | `NodeLifecycleOverflowTest.py` | Atomic reservation of session and close events under lifecycle pressure                                                          |

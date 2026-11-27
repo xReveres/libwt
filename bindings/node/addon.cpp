@@ -1,5 +1,8 @@
 #include <node_api.h>
+#include <libwt/Client.hpp>
 #include <libwt/Server.hpp>
+#include <openssl/evp.h> // Node's bundled OpenSSL: SHA-256 for certificate hashes.
+#include <array>
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -68,12 +71,20 @@ struct Native
     static constexpr size_t StreamHigh = 256 * 1024;
     static constexpr size_t StreamLow = 64 * 1024;
     static constexpr size_t LogLimit = 256;
-    std::unique_ptr<libwt::Server> server;
-    ~Native()
+    std::unique_ptr<libwt::Server> server; // Exactly one of server and client is set.
+    std::unique_ptr<libwt::Client> client;
+    void Stop()
     {
         if (server)
             server->Stop();
+        if (client)
+            client->Close();
     }
+    libwt::ServerStatistics Statistics() const
+    {
+        return server ? server->GetStatistics() : client->GetStatistics();
+    }
+    ~Native() { Stop(); }
 };
 
 void Check(napi_env env, napi_status status)
@@ -196,7 +207,7 @@ Native *Unwrap(napi_env env, napi_value object)
     Native *result = nullptr;
     Check(env, napi_unwrap(env, object, reinterpret_cast<void **>(&result)));
     if (!result)
-        throw std::invalid_argument("Invalid server handle");
+        throw std::invalid_argument("Invalid endpoint handle");
     return result;
 }
 void Finalize(napi_env, void *data, void *)
@@ -459,18 +470,149 @@ std::shared_ptr<StreamHandle> RegisterStream(Native *state, const libwt::StreamP
     return handle;
 }
 
+// Fields of EndpointConfig and the bridge's datagram queue bound.
+void ParseEndpoint(napi_env env, napi_value config_value, Native *native,
+                   libwt::EndpointConfig &config)
+{
+    config.idle_timeout_ms =
+        OptionalUint(env, config_value, "idleTimeoutMs", config.idle_timeout_ms);
+    config.handshake_timeout_ms =
+        OptionalUint(env, config_value, "handshakeTimeoutMs", config.handshake_timeout_ms);
+    native->datagram_limit = OptionalUint(env, config_value, "maxPendingDatagrams", 1024);
+    if (!native->datagram_limit || native->datagram_limit > 65536)
+        throw std::invalid_argument("maxPendingDatagrams must be 1..65536");
+    const auto bidirectional = OptionalUint(env, config_value, "maxIncomingBidirectionalStreams",
+                                            config.max_incoming_bidirectional_streams);
+    const auto unidirectional = OptionalUint(env, config_value, "maxIncomingUnidirectionalStreams",
+                                             config.max_incoming_unidirectional_streams);
+    if (bidirectional > UINT16_MAX)
+        throw std::invalid_argument("maxIncomingBidirectionalStreams exceeds 65535");
+    if (unidirectional > UINT16_MAX)
+        throw std::invalid_argument("maxIncomingUnidirectionalStreams exceeds 65535");
+    config.max_incoming_bidirectional_streams = static_cast<uint16_t>(bidirectional);
+    config.max_incoming_unidirectional_streams = static_cast<uint16_t>(unidirectional);
+    config.stream_send_queue_bytes =
+        OptionalUint(env, config_value, "streamSendQueueBytes",
+                     static_cast<uint32_t>(config.stream_send_queue_bytes));
+    if (!config.stream_send_queue_bytes)
+        throw std::invalid_argument("streamSendQueueBytes must be 1..4294967295");
+}
+napi_value ConfigObject(napi_env env, napi_callback_info info)
+{
+    auto config_value = Args(env, info, 1)[0];
+    napi_valuetype type;
+    Check(env, napi_typeof(env, config_value, &type));
+    if (type != napi_object)
+        throw std::invalid_argument("Configuration must be an object");
+    return config_value;
+}
+napi_value WrapNative(napi_env env, std::unique_ptr<Native> native)
+{
+    auto object = Object(env);
+    Check(env, napi_wrap(env, object, native.get(), Finalize, nullptr, nullptr));
+    native.release();
+    return object;
+}
+// The JavaScript bridge shared by Server and Client: sessions, streams, datagrams and logs
+// become events in the native queue that JavaScript polls.
+void Bridge(Native *state, libwt::EndpointConfig &config)
+{
+    config.on_session = [state](const libwt::SessionPtr &session)
+    {
+        auto handle = std::make_shared<SessionHandle>();
+        handle->session = session;
+        bool exposed = false;
+        {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            if (state->lifecycle_used + 2 <= state->lifecycle_limit)
+            {
+                state->sessions.emplace(session->Id(), Entry{handle});
+                try
+                {
+                    state->events.emplace_back("session", session->Id(), handle);
+                }
+                catch (...)
+                {
+                    state->sessions.erase(session->Id());
+                    throw;
+                }
+                state->lifecycle_used += 2;
+                exposed = true;
+            }
+        }
+        if (!exposed)
+        {
+            session->Close();
+            return;
+        }
+        // Installed here, inside on_session, so no incoming stream is missed.
+        session->SetStreamHandler(
+            [state](libwt::Session &owner, const libwt::StreamPtr &stream)
+            {
+                const auto session_id = owner.Id();
+                {
+                    std::lock_guard<std::mutex> lock(state->mutex);
+                    if (!state->sessions.count(session_id))
+                    {
+                        // Not exposed to JavaScript (closing or never published).
+                        stream->StopSending(0);
+                        stream->Reset(0);
+                        return;
+                    }
+                }
+                RegisterStream(state, stream, session_id, true);
+            });
+        session->SetDatagramHandler(
+            [state, id = session->Id()](libwt::Session &, const uint8_t *data, size_t size)
+            {
+                std::lock_guard<std::mutex> lock(state->mutex);
+                auto found = state->sessions.find(id);
+                if (found == state->sessions.end())
+                    return;
+                if (state->queued_datagrams >= state->datagram_limit)
+                {
+                    ++state->dropped_datagrams;
+                    ++found->second.handle->dropped_datagrams;
+                    return;
+                }
+                Event event{"datagram", id, found->second.handle};
+                if (size)
+                    event.data.assign(data, data + size);
+                state->events.push_back(std::move(event));
+                ++state->queued_datagrams;
+            });
+    };
+    config.on_close = [state](const libwt::SessionPtr &session)
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        auto found = state->sessions.find(session->Id());
+        if (found == state->sessions.end())
+            return;
+        found->second.handle->closed = true;
+        state->events.emplace_back("close", session->Id(), found->second.handle);
+        state->sessions.erase(found);
+    };
+    config.on_log = [state](const libwt::LogRecord &record)
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        if (state->queued_logs >= Native::LogLimit)
+        {
+            ++state->dropped_logs;
+            return;
+        }
+        Event event{"log", 0, {}};
+        event.record = record;
+        state->events.push_back(std::move(event));
+        ++state->queued_logs;
+    };
+}
 napi_value Create(napi_env env, napi_callback_info info)
 {
     return Guard(
         env,
         [&]
         {
-            auto args = Args(env, info, 1);
-            auto config_value = args[0];
-            napi_valuetype type;
-            Check(env, napi_typeof(env, config_value, &type));
-            if (type != napi_object)
-                throw std::invalid_argument("Configuration must be an object");
+            auto config_value = ConfigObject(env, info);
             auto native = std::make_unique<Native>();
             libwt::ServerConfig config;
             config.bind_address =
@@ -481,137 +623,146 @@ napi_value Create(napi_env env, napi_callback_info info)
             config.port = static_cast<uint16_t>(port);
             config.certificate_file = OptionalText(env, config_value, "certificateFile");
             config.private_key_file = OptionalText(env, config_value, "privateKeyFile");
-            config.idle_timeout_ms =
-                OptionalUint(env, config_value, "idleTimeoutMs", config.idle_timeout_ms);
-            config.handshake_timeout_ms =
-                OptionalUint(env, config_value, "handshakeTimeoutMs", config.handshake_timeout_ms);
             config.max_connections = OptionalUint(env, config_value, "maxConnections", 1024);
             if (!config.max_connections || config.max_connections > 65536)
                 throw std::invalid_argument("maxConnections must be 1..65536");
-            native->datagram_limit = OptionalUint(env, config_value, "maxPendingDatagrams", 1024);
-            if (!native->datagram_limit || native->datagram_limit > 65536)
-                throw std::invalid_argument("maxPendingDatagrams must be 1..65536");
+            ParseEndpoint(env, config_value, native.get(), config);
             native->lifecycle_limit = config.max_connections * 2 + 64;
-            const auto bidirectional =
-                OptionalUint(env, config_value, "maxIncomingBidirectionalStreams",
-                             config.max_incoming_bidirectional_streams);
-            const auto unidirectional =
-                OptionalUint(env, config_value, "maxIncomingUnidirectionalStreams",
-                             config.max_incoming_unidirectional_streams);
-            if (bidirectional > UINT16_MAX)
-                throw std::invalid_argument("maxIncomingBidirectionalStreams exceeds 65535");
-            if (unidirectional > UINT16_MAX)
-                throw std::invalid_argument("maxIncomingUnidirectionalStreams exceeds 65535");
-            config.max_incoming_bidirectional_streams = static_cast<uint16_t>(bidirectional);
-            config.max_incoming_unidirectional_streams = static_cast<uint16_t>(unidirectional);
-            config.stream_send_queue_bytes =
-                OptionalUint(env, config_value, "streamSendQueueBytes",
-                             static_cast<uint32_t>(config.stream_send_queue_bytes));
-            if (!config.stream_send_queue_bytes)
-                throw std::invalid_argument("streamSendQueueBytes must be 1..4294967295");
             const auto path = OptionalText(env, config_value, "path", "/echo");
             const auto origin = OptionalText(env, config_value, "origin");
             const auto authority = OptionalText(env, config_value, "authority");
-            Native *state = native.get();
             config.on_request = [path, origin, authority](const libwt::Request &request)
             {
                 return request.path == path && (origin.empty() || request.origin == origin) &&
                        (authority.empty() || request.authority == authority);
             };
-            config.on_session = [state](const libwt::SessionPtr &session)
-            {
-                auto handle = std::make_shared<SessionHandle>();
-                handle->session = session;
-                bool exposed = false;
-                {
-                    std::lock_guard<std::mutex> lock(state->mutex);
-                    if (state->lifecycle_used + 2 <= state->lifecycle_limit)
-                    {
-                        state->sessions.emplace(session->Id(), Entry{handle});
-                        try
-                        {
-                            state->events.emplace_back("session", session->Id(), handle);
-                        }
-                        catch (...)
-                        {
-                            state->sessions.erase(session->Id());
-                            throw;
-                        }
-                        state->lifecycle_used += 2;
-                        exposed = true;
-                    }
-                }
-                if (!exposed)
-                {
-                    session->Close();
-                    return;
-                }
-                // Installed here, inside on_session, so no incoming stream is missed.
-                session->SetStreamHandler(
-                    [state](libwt::Session &owner, const libwt::StreamPtr &stream)
-                    {
-                        const auto session_id = owner.Id();
-                        {
-                            std::lock_guard<std::mutex> lock(state->mutex);
-                            if (!state->sessions.count(session_id))
-                            {
-                                // Not exposed to JavaScript (closing or never published).
-                                stream->StopSending(0);
-                                stream->Reset(0);
-                                return;
-                            }
-                        }
-                        RegisterStream(state, stream, session_id, true);
-                    });
-                session->SetDatagramHandler(
-                    [state, id = session->Id()](libwt::Session &, const uint8_t *data, size_t size)
-                    {
-                        std::lock_guard<std::mutex> lock(state->mutex);
-                        auto found = state->sessions.find(id);
-                        if (found == state->sessions.end())
-                            return;
-                        if (state->queued_datagrams >= state->datagram_limit)
-                        {
-                            ++state->dropped_datagrams;
-                            ++found->second.handle->dropped_datagrams;
-                            return;
-                        }
-                        Event event{"datagram", id, found->second.handle};
-                        if (size)
-                            event.data.assign(data, data + size);
-                        state->events.push_back(std::move(event));
-                        ++state->queued_datagrams;
-                    });
-            };
-            config.on_close = [state](const libwt::SessionPtr &session)
-            {
-                std::lock_guard<std::mutex> lock(state->mutex);
-                auto found = state->sessions.find(session->Id());
-                if (found == state->sessions.end())
-                    return;
-                found->second.handle->closed = true;
-                state->events.emplace_back("close", session->Id(), found->second.handle);
-                state->sessions.erase(found);
-            };
-            config.on_log = [state](const libwt::LogRecord &record)
-            {
-                std::lock_guard<std::mutex> lock(state->mutex);
-                if (state->queued_logs >= Native::LogLimit)
-                {
-                    ++state->dropped_logs;
-                    return;
-                }
-                Event event{"log", 0, {}};
-                event.record = record;
-                state->events.push_back(std::move(event));
-                ++state->queued_logs;
-            };
+            Bridge(native.get(), config);
             native->server = std::make_unique<libwt::Server>(std::move(config));
-            auto object = Object(env);
-            Check(env, napi_wrap(env, object, native.get(), Finalize, nullptr, nullptr));
-            native.release();
-            return object;
+            return WrapNative(env, std::move(native));
         });
+}
+using Hash = std::array<uint8_t, 32>;
+// serverCertificateHashes, as the browser's WebTransportHash list: sha-256 values given as
+// 32 bytes or 64 hexadecimal characters.
+std::vector<Hash> CertificateHashes(napi_env env, napi_value config_value)
+{
+    std::vector<Hash> result;
+    if (!Has(env, config_value, "serverCertificateHashes"))
+        return result;
+    const auto list = Property(env, config_value, "serverCertificateHashes");
+    bool array;
+    Check(env, napi_is_array(env, list, &array));
+    if (!array)
+        throw std::invalid_argument("serverCertificateHashes must be an array");
+    uint32_t length;
+    Check(env, napi_get_array_length(env, list, &length));
+    for (uint32_t i = 0; i < length; ++i)
+    {
+        napi_value entry, value;
+        Check(env, napi_get_element(env, list, i, &entry));
+        napi_valuetype type;
+        Check(env, napi_typeof(env, entry, &type));
+        if (type != napi_object || OptionalText(env, entry, "algorithm") != "sha-256" ||
+            !Has(env, entry, "value"))
+            throw std::invalid_argument(
+                "serverCertificateHashes entries must be { algorithm: 'sha-256', value }");
+        value = Property(env, entry, "value");
+        Hash hash{};
+        Check(env, napi_typeof(env, value, &type));
+        bool typed = false, dataview = false, buffer = false;
+        Check(env, napi_is_typedarray(env, value, &typed));
+        Check(env, napi_is_dataview(env, value, &dataview));
+        Check(env, napi_is_arraybuffer(env, value, &buffer));
+        void *data = nullptr;
+        size_t size = 0;
+        napi_value backing;
+        size_t offset;
+        if (type == napi_string)
+        {
+            const auto text = Text(env, value);
+            if (text.size() != 64 ||
+                text.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos)
+                throw std::invalid_argument("A certificate hash string must be 64 hex digits");
+            for (size_t j = 0; j < hash.size(); ++j)
+                hash[j] = static_cast<uint8_t>(std::stoul(text.substr(j * 2, 2), nullptr, 16));
+        }
+        else if (typed || dataview || buffer)
+        {
+            if (typed)
+            {
+                static const size_t element[] = {1, 1, 1, 2, 2, 4, 4, 4, 8, 8, 8};
+                napi_typedarray_type kind;
+                Check(env, napi_get_typedarray_info(env, value, &kind, &size, &data, &backing,
+                                                    &offset));
+                size *= static_cast<size_t>(kind) < std::size(element) ? element[kind] : 0;
+            }
+            else if (dataview)
+                Check(env, napi_get_dataview_info(env, value, &size, &data, &backing, &offset));
+            else
+                Check(env, napi_get_arraybuffer_info(env, value, &data, &size));
+            if (size != hash.size())
+                throw std::invalid_argument("A certificate hash must be 32 bytes");
+            std::memcpy(hash.data(), data, size);
+        }
+        else
+            throw std::invalid_argument("A certificate hash must be bytes or a hex string");
+        result.push_back(hash);
+    }
+    if (result.empty())
+        throw std::invalid_argument("serverCertificateHashes must not be empty");
+    return result;
+}
+napi_value CreateClient(napi_env env, napi_callback_info info)
+{
+    return Guard(
+        env,
+        [&]
+        {
+            auto config_value = ConfigObject(env, info);
+            auto native = std::make_unique<Native>();
+            libwt::ClientConfig config;
+            if (!Has(env, config_value, "url"))
+                throw std::invalid_argument("url is required");
+            config.url = OptionalText(env, config_value, "url");
+            config.origin = OptionalText(env, config_value, "origin");
+            ParseEndpoint(env, config_value, native.get(), config);
+            native->lifecycle_limit = 2 + 64;
+            if (auto hashes = CertificateHashes(env, config_value); !hashes.empty())
+                config.verify_certificate = [hashes](const uint8_t *der, size_t size)
+                {
+                    Hash digest{};
+                    unsigned digest_size = 0;
+                    if (!EVP_Digest(der, size, digest.data(), &digest_size, EVP_sha256(),
+                                    nullptr) ||
+                        digest_size != digest.size())
+                        return false;
+                    return std::find(hashes.begin(), hashes.end(), digest) != hashes.end();
+                };
+            Native *state = native.get();
+            config.on_failure = [state](const std::string &reason)
+            {
+                std::lock_guard<std::mutex> lock(state->mutex);
+                Event event{"failure", 0, {}};
+                event.record = libwt::LogRecord{libwt::LogLevel::Error, reason, std::nullopt};
+                state->events.push_back(std::move(event));
+                ++state->lifecycle_used; // Released by Poll like other lifecycle events.
+            };
+            Bridge(state, config);
+            native->client = std::make_unique<libwt::Client>(std::move(config));
+            return WrapNative(env, std::move(native));
+        });
+}
+napi_value Connect(napi_env env, napi_callback_info info)
+{
+    return Guard(env,
+                 [&]
+                 {
+                     auto *state = Unwrap(env, Args(env, info, 1)[0]);
+                     std::string error;
+                     if (!state->client || !state->client->Connect(error))
+                         throw std::runtime_error(state->client ? error : "Not a client");
+                     return Undefined(env);
+                 });
 }
 napi_value Start(napi_env env, napi_callback_info info)
 {
@@ -621,6 +772,8 @@ napi_value Start(napi_env env, napi_callback_info info)
                      auto args = Args(env, info, 1);
                      auto *state = Unwrap(env, args[0]);
                      std::string error;
+                     if (!state->server)
+                         throw std::runtime_error("Not a server");
                      if (!state->server->Start(error))
                          throw std::runtime_error(error);
                      return Undefined(env);
@@ -632,7 +785,7 @@ napi_value Stop(napi_env env, napi_callback_info info)
                  [&]
                  {
                      auto args = Args(env, info, 1);
-                     Unwrap(env, args[0])->server->Stop();
+                     Unwrap(env, args[0])->Stop();
                      return Undefined(env);
                  });
 }
@@ -644,8 +797,10 @@ napi_value Reload(napi_env env, napi_callback_info info)
         {
             auto args = Args(env, info, 3);
             std::string error;
-            if (!Unwrap(env, args[0])
-                     ->server->ReloadCertificate(Text(env, args[1]), Text(env, args[2]), error))
+            auto *state = Unwrap(env, args[0]);
+            if (!state->server)
+                throw std::runtime_error("Not a server");
+            if (!state->server->ReloadCertificate(Text(env, args[1]), Text(env, args[2]), error))
                 throw std::runtime_error(error);
             return Undefined(env);
         });
@@ -695,7 +850,9 @@ napi_value Poll(napi_env env, napi_callback_info info)
             {
                 auto item = Object(env);
                 Set(env, item, "type", String(env, event.type));
-                if (event.type == "log")
+                if (event.type == "failure")
+                    Set(env, item, "message", String(env, event.record->message));
+                else if (event.type == "log")
                 {
                     const auto &record = *event.record;
                     Set(env, item, "level",
@@ -866,7 +1023,7 @@ napi_value ServerStats(napi_env env, napi_callback_info info)
                  {
                      auto args = Args(env, info, 1);
                      auto *state = Unwrap(env, args[0]);
-                     auto value = Stats(env, state->server->GetStatistics());
+                     auto value = Stats(env, state->Statistics());
                      {
                          std::lock_guard<std::mutex> lock(state->mutex);
                          SetBig(env, value, "bridge_dropped_datagrams", state->dropped_datagrams);
@@ -914,6 +1071,8 @@ napi_value Init(napi_env env, napi_value exports)
 {
     napi_property_descriptor methods[] = {
         {"create", nullptr, Create, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"createClient", nullptr, CreateClient, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"connect", nullptr, Connect, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"start", nullptr, Start, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"stop", nullptr, Stop, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"reload", nullptr, Reload, nullptr, nullptr, nullptr, napi_default, nullptr},

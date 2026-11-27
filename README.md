@@ -99,7 +99,7 @@ if (!client.Connect(error))
 Call `client.Close()` when finished. The [C++ API guide](docs/api.md#client-configuration)
 covers the fields and return values.
 
-The local Node.js binding exposes `Server` and `Session` (server only):
+The local Node.js binding exposes `Server` and `Client`, with `Session` and `Stream` objects for both:
 
 ```js
 const { Server } = require('./bindings/node');
@@ -116,7 +116,8 @@ process.on('SIGINT', () => server.stop());
 process.on('SIGTERM', () => server.stop());
 ```
 
-See [Node.js API](docs/node.md) for configuration, events, and streams, and
+See [Node.js API](docs/node.md) for configuration, events, streams, and the `Client`
+example with certificate hashes, and
 [running the examples](docs/building.md#running-the-examples) for local certificates
 and the browser example. A successful send means queued, not delivered.
 
@@ -127,7 +128,7 @@ and the browser example. A successful send means queued, not delivered.
 | [Build and installation](docs/building.md) | Requirements, CMake options, consumers, examples        |
 | [Architecture](docs/architecture.md)       | Directory map, components, ownership, protocol limits   |
 | [C++ API](docs/api.md)                     | Configuration, sessions, streams, callbacks, statistics |
-| [Node.js API](docs/node.md)                | JavaScript/TypeScript API, queues, environment variable |
+| [Node.js API](docs/node.md)                | Server and Client APIs, queues, environment variable    |
 | [Development](docs/development.md)         | Test suites, formatting, contribution workflow          |
 | [Troubleshooting](docs/troubleshooting.md) | Build, TLS, admission, datagrams, streams, shutdown     |
 

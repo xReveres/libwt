@@ -91,16 +91,18 @@ const streamEvents = {
   'stream-close': 'close',
 };
 
-class Server extends EventEmitter {
+// Event dispatch shared by Server and Client: native callbacks queue events that poll()
+// turns into Session, Stream and endpoint events.
+class Endpoint extends EventEmitter {
   #sessions = new Map();
   #streams = new Map();
   #events = [];
   #eventIndex = 0;
   #dispatching = false;
   #pollAgain = false;
-  constructor(config) {
+  constructor(handle) {
     super();
-    this.handle = native.create(config);
+    this.handle = handle;
     this.timer = null;
   }
   #openStream = (sessionHandle, bidirectional) => {
@@ -110,11 +112,6 @@ class Server extends EventEmitter {
     this.#streams.set(opened.id, stream);
     return stream;
   };
-  start() {
-    if (this.timer !== null) return;
-    native.start(this.handle);
-    this.timer = setInterval(() => this.poll(), 5);
-  }
   poll() {
     if (this.#dispatching) {
       this.#pollAgain = true;
@@ -159,6 +156,10 @@ class Server extends EventEmitter {
             else stream.emit(name);
           } else if (event.type === 'server-close') {
             this.emit('close', event.session);
+            this.ended();
+          } else if (event.type === 'failure') {
+            this.emit('failure', event.message);
+            this.ended();
           } else {
             const session = this.#sessions.get(event.id);
             if (!session) continue;
@@ -181,17 +182,55 @@ class Server extends EventEmitter {
       this.#dispatching = false;
     }
   }
-  stop() {
+  // Called after a session's 'close' or a 'failure'; the client stops polling then.
+  ended() {}
+  stopTimer() {
     if (this.timer !== null) clearInterval(this.timer);
     this.timer = null;
+  }
+  startTimer() {
+    if (this.timer === null) this.timer = setInterval(() => this.poll(), 5);
+  }
+  statistics() {
+    return native.statistics(this.handle);
+  }
+}
+
+class Server extends Endpoint {
+  constructor(config) {
+    super(native.create(config));
+  }
+  start() {
+    if (this.timer !== null) return;
+    native.start(this.handle);
+    this.startTimer();
+  }
+  stop() {
+    this.stopTimer();
     native.stop(this.handle);
     this.poll();
   }
   reloadCertificate(cert, key) {
     native.reload(this.handle, cert, key);
   }
-  statistics() {
-    return native.statistics(this.handle);
+}
+
+// One WebTransport session over one QUIC connection; polls only while connecting or open.
+class Client extends Endpoint {
+  constructor(config) {
+    super(native.createClient(config));
+  }
+  connect() {
+    native.connect(this.handle);
+    this.startTimer();
+  }
+  ended() {
+    this.stopTimer();
+  }
+  close() {
+    this.stopTimer();
+    native.stop(this.handle);
+    this.poll();
   }
 }
-module.exports = { Server, Session, Stream };
+module.exports = { Server, Client, Session, Stream };

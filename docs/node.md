@@ -4,6 +4,8 @@ Build with `LIBWT_BUILD_NODE=ON` or the `node` preset before requiring
 `bindings/node`. The binding is a local CommonJS package named `libwt-local`, marked
 `private: true`; there is no npm publication or prebuilt binary installation flow.
 TypeScript declarations are in [`index.d.ts`](../bindings/node/index.d.ts).
+The module exports `Server` for accepting sessions and `Client` for opening them;
+both emit the same `Session` and `Stream` objects.
 
 ## Example
 
@@ -96,6 +98,96 @@ The server's `'close'` event is a **session close notification**, not a separate
 server-stopped event. Datagram events belong to sessions. Internal `handle` and
 `timer` properties are implementation details; application code should use the methods above.
 
+## Client
+
+`Client` extends `EventEmitter` and opens one WebTransport session per QUIC connection.
+It accepts the shared `EndpointConfig` fields (`idleTimeoutMs`, `handshakeTimeoutMs`,
+`maxPendingDatagrams`, `maxIncomingBidirectionalStreams`,
+`maxIncomingUnidirectionalStreams`, `streamSendQueueBytes`) with the same names and
+bounds as the server table above, plus these `ClientConfig` fields:
+
+| Property                  | Meaning                                                                                               |
+| ------------------------- | ----------------------------------------------------------------------------------------------------- |
+| `url`                     | Required `https://host[:port]/path`; the port defaults to 443                                         |
+| `origin`                  | Origin value sent with the session request                                                            |
+| `serverCertificateHashes` | Optional pins, described below; when omitted, the system trust store validates the server certificate |
+
+`new Client(config)` throws for invalid fields: a missing `url`, a malformed hash or
+an out-of-range number. `connect()` throws for a malformed `url` and when a connection
+is already in progress or open.
+
+| Method                           | Behavior                                                                                                                                       |
+| -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `connect(): void`                | Starts connecting and a 5 ms polling timer. Throws as described above.                                                                         |
+| `poll(): void`                   | Drains pending events synchronously.                                                                                                           |
+| `close(): void`                  | Closes the connection and delivers pending events. A published session emits its `'close'`; closing before a session exists emits `'failure'`. |
+| `statistics(): ServerStatistics` | Same counters as `Server.statistics()`, including `bridge_dropped_datagrams` and `bridge_dropped_logs`.                                        |
+
+| Event       | Argument                         | When emitted                                                                                                                            |
+| ----------- | -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `'session'` | `Session`                        | The session is established                                                                                                              |
+| `'close'`   | `Session`                        | That session ends                                                                                                                       |
+| `'failure'` | `reason: string`                 | The connection ended without a session: handshake, certificate, SETTINGS, a non-200 response such as 403, or `close()` before a session |
+| `'log'`     | `{ level, message, sessionId? }` | Native warning or error                                                                                                                 |
+
+The timer started by `connect()` stops by itself after `'failure'` or the session's
+`'close'`, so a client process can exit once the connection has ended. `stream.local`
+is true for streams this client opened.
+
+### Server certificate hashes
+
+`serverCertificateHashes` works like the browser's `WebTransport` option. Each entry
+is `{ algorithm: 'sha-256', value }`, where `value` is 32 bytes (a `Buffer`,
+`ArrayBufferView`, or `ArrayBuffer`) or 64 hexadecimal characters. The SHA-256 of the
+server's DER certificate is computed natively with Node's bundled OpenSSL and must
+match one entry. Self-signed certificates therefore work only with a pin. To compute
+a pin from a PEM certificate:
+
+```js
+const crypto = require('node:crypto');
+const value = crypto.createHash('sha256').update(new crypto.X509Certificate(pem).raw).digest();
+```
+
+### Client example
+
+```js
+'use strict';
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const { Client } = require('./bindings/node');
+
+const pem = fs.readFileSync('build/certs/cert.pem', 'utf8');
+const client = new Client({
+  url: 'https://127.0.0.1:4433/echo',
+  serverCertificateHashes: [
+    {
+      algorithm: 'sha-256',
+      value: crypto.createHash('sha256').update(new crypto.X509Certificate(pem).raw).digest(),
+    },
+  ],
+});
+client.on('log', (record) => console.error(record.level, record.message));
+client.on('failure', (reason) => console.error('Connection failed:', reason));
+client.on('session', (session) => {
+  session.on('datagram', (data) => console.log('Datagram:', data.toString()));
+  session.on('close', () => console.log('Session closed'));
+
+  const sent = session.send(Buffer.from('hello'));
+  if (sent !== 'accepted') console.error('Datagram rejected:', sent);
+
+  // The echo example server above answers datagrams only, so this stream is not echoed.
+  const stream = session.openBidirectionalStream();
+  if (stream === null) {
+    console.error('Stream could not be opened');
+  } else {
+    stream.on('data', (data) => console.log('Stream data:', data.toString()));
+    stream.send(Buffer.from('hello over a stream'), { fin: true });
+  }
+});
+client.connect();
+process.on('SIGINT', () => client.close());
+```
+
 ## Session
 
 Instances are created by libwt; `new Session()` is unsupported. `Session` extends
@@ -103,7 +195,7 @@ Instances are created by libwt; `new Session()` is unsupported. `Session` extend
 
 | Member                                       | Meaning                                                                                               |
 | -------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
-| `id: bigint`                                 | Read-only identity within the server                                                                  |
+| `id: bigint`                                 | Read-only identity within the endpoint                                                                |
 | `request: Request`                           | Read-only frozen metadata: `authority`, `path`, `origin`, `peerAddress` strings and `peerPort` number |
 | `closed: boolean`                            | Native close state; can become true before the queued close event is delivered                        |
 | `send(data: Buffer): DatagramResult`         | Copies and queues a payload; accepts a Node `Buffer`                                                  |
@@ -119,7 +211,7 @@ bridge events, not this outgoing queue.
 Streams are opened with `openBidirectionalStream(): Stream | null` and
 `openUnidirectionalStream(): Stream | null` (`null` when the session is closed or MsQuic
 refuses). Session events are `'datagram'` with a copied `Buffer`, `'stream'` with a
-`Stream` for each client-opened stream, and `'close'` with no arguments.
+`Stream` for each stream the peer opens, and `'close'` with no arguments.
 Retained sessions keep their metadata and counters after shutdown. Sends after
 close normally return `'state'`; transport samples report `available: false`.
 
@@ -131,9 +223,9 @@ reliable byte stream with no message boundaries: chunk boundaries of `'data'` ar
 
 | Member                                           | Meaning                                                                                                                                                                        |
 | ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `id: bigint \| null`                             | QUIC stream id; `null` until MsQuic starts a server-opened stream, then refreshed on access                                                                                    |
+| `id: bigint \| null`                             | QUIC stream id; `null` until MsQuic starts a locally opened stream, then refreshed on access                                                                                   |
 | `sessionId: bigint`                              | Owning session's `id`                                                                                                                                                          |
-| `bidirectional`, `local: boolean`                | `local` is true for server-opened streams                                                                                                                                      |
+| `bidirectional`, `local: boolean`                | `local` is true for streams opened by this endpoint (server or client)                                                                                                         |
 | `send(data: Buffer, { fin }?): StreamSendResult` | Copies and queues bytes; `fin: true` finishes the send side. `'accepted'`, `'size'` (larger than `streamSendQueueBytes`), `'queue'` (wait for `'drain'`), `'state'`, `'error'` |
 | `finish(): StreamSendResult`                     | Sends FIN                                                                                                                                                                      |
 | `reset(code = 0): void`                          | Aborts the send side (RESET_STREAM) with an unsigned 32-bit WebTransport code                                                                                                  |
@@ -167,9 +259,10 @@ console.log(json);
 ## Event delivery and queue limits
 
 Native callbacks copy events into a mutex-protected queue. JavaScript polls that
-queue every 5 ms after successful startup; listeners run on the JavaScript thread.
-The timer keeps the process alive until `stop()` is called. Event-loop blocking
-delays delivery and can exhaust bridge capacity.
+queue every 5 ms after successful startup (`Server.start()` or `Client.connect()`);
+listeners run on the JavaScript thread. A server's timer keeps the process alive until
+`stop()` is called; a client's timer stops after `'failure'` or the session's `'close'`.
+Event-loop blocking delays delivery and can exhaust bridge capacity.
 
 - Queued datagrams across all sessions are bounded by `maxPendingDatagrams`.
   Overflow drops new incoming bridge events and increments server and session
