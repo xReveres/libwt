@@ -9,7 +9,7 @@ then handle each accepted session through the C++ callback API or Node.js events
 
 ## Features
 
-- Datagram send and receive with copied outgoing payloads and explicit rejection reasons.
+- Datagram send and receive with copied outgoing payloads and explicit rejection reasons; `MaxDatagramSize()` reports the current payload limit.
 - Bidirectional streams (client- or server-opened) and unidirectional streams (server-opened send-only, client-opened receive-only) on the same session, with bounded per-stream send queues, flow-controlled receive, and per-stream statistics.
 - Request metadata and admission checks before a session is exposed to the application.
 - One accepted WebTransport session per QUIC connection.

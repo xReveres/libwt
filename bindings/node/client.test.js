@@ -163,6 +163,12 @@ test('datagram echo', async (t) => {
     done = true;
     await sender;
   }
+  const max = cs.datagrams.maxDatagramSize;
+  assert.ok(max > 0);
+  assert.equal(cs.send(Buffer.alloc(max)), 'accepted');
+  assert.equal(cs.send(Buffer.alloc(max + 1)), 'size');
+  cs.close();
+  assert.equal(cs.datagrams.maxDatagramSize, 0);
 });
 
 test('client-opened bidirectional stream is echoed with fin', async (t) => {

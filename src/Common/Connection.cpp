@@ -45,6 +45,10 @@ DatagramResult Session::TrySendDatagram(const void *data, size_t size)
     impl_->total->RecordSend(result, size);
     return result;
 }
+size_t Session::MaxDatagramSize() const
+{
+    return impl_->datagram_limit();
+}
 TransportStatistics Session::GetTransportStatistics() const
 {
     return impl_->transport();
@@ -117,28 +121,33 @@ TransportStatistics detail::Endpoint::Connection::GetTransportStatistics(uint64_
     return result;
 }
 
+std::optional<size_t> detail::Endpoint::Connection::DatagramLimitLocked(uint64_t id) const
+{
+    const size_t maximum = max_datagram.load();
+    if (!handle || closing || !session_active || !session || session->Id() != id || !maximum)
+        return std::nullopt;
+    const size_t header = VarIntSize(session_stream_id / 4);
+    return std::min(maximum > header ? maximum - header : 0, MaxDatagramPayloadBytes);
+}
+
 DatagramResult
 detail::Endpoint::Connection::SendDatagram(uint64_t id, const void *data, size_t size,
                                        const std::shared_ptr<detail::SessionCounters> &counters)
 {
     if (!data && size)
         return DatagramResult::Error;
-    if (size > MaxDatagramPayloadBytes)
-        return DatagramResult::Size;
     std::lock_guard<std::mutex> lock(send_mutex);
-    if (!handle || closing || !session_active || !session || session->Id() != id)
+    const auto limit = DatagramLimitLocked(id);
+    if (!limit)
         return DatagramResult::State;
+    if (size > *limit)
+        return DatagramResult::Size;
     if (pending_sends >= MaxPendingSends)
         return DatagramResult::Queue;
     try
     {
         Bytes bytes;
         WriteVarInt(bytes, session_stream_id / 4);
-        const auto maximum = max_datagram.load();
-        if (!maximum)
-            return DatagramResult::State;
-        if (bytes.size() + size > maximum)
-            return DatagramResult::Size;
         if (size)
         {
             auto begin = static_cast<const uint8_t *>(data);
@@ -270,6 +279,14 @@ SessionPtr detail::Endpoint::Connection::NewSession(Request incoming)
     {
         auto connection = weak.lock();
         return connection ? connection->GetTransportStatistics(id) : TransportStatistics{};
+    };
+    state->datagram_limit = [weak, id]
+    {
+        auto connection = weak.lock();
+        if (!connection)
+            return size_t{0};
+        std::lock_guard<std::mutex> lock(connection->send_mutex);
+        return connection->DatagramLimitLocked(id).value_or(0);
     };
     state->open = [weak, id](bool bidirectional)
     {

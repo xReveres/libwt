@@ -164,7 +164,8 @@ Tracked peer streams cannot exceed the advertised QUIC limits, which derive from
 
 The negotiated datagram limit and path MTU usually impose a much smaller payload
 limit than the absolute ceiling. The HTTP/3 identifier also consumes space.
-There is no API for querying a guaranteed maximum application payload size.
+`Session::MaxDatagramSize()` reports the payload limit that applies right now, which
+can change during the session; it is not a guaranteed maximum.
 
 Node adds separate bounded queues for datagrams, logs, and lifecycle events; see
 [Node queue behavior](node.md#event-delivery-and-queue-limits).

@@ -193,15 +193,16 @@ process.on('SIGINT', () => client.close());
 Instances are created by libwt; `new Session()` is unsupported. `Session` extends
 `EventEmitter` and has these properties and methods:
 
-| Member                                       | Meaning                                                                                               |
-| -------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
-| `id: bigint`                                 | Read-only identity within the endpoint                                                                |
-| `request: Request`                           | Read-only frozen metadata: `authority`, `path`, `origin`, `peerAddress` strings and `peerPort` number |
-| `closed: boolean`                            | Native close state; can become true before the queued close event is delivered                        |
-| `send(data: Buffer): DatagramResult`         | Copies and queues a payload; accepts a Node `Buffer`                                                  |
-| `close(): void`                              | Initiates connection shutdown; harmless after close                                                   |
-| `statistics(): SessionStatistics`            | Native counters plus this session's `bridge_dropped_datagrams`                                        |
-| `transportStatistics(): TransportStatistics` | Live sample with an `available` flag                                                                  |
+| Member                                       | Meaning                                                                                                     |
+| -------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `id: bigint`                                 | Read-only identity within the endpoint                                                                      |
+| `request: Request`                           | Read-only frozen metadata: `authority`, `path`, `origin`, `peerAddress` strings and `peerPort` number       |
+| `closed: boolean`                            | Native close state; can become true before the queued close event is delivered                              |
+| `send(data: Buffer): DatagramResult`         | Copies and queues a payload; accepts a Node `Buffer`                                                        |
+| `datagrams.maxDatagramSize: number`          | Largest payload `send()` accepts now; may change during the session, 0 when closed or datagrams unavailable |
+| `close(): void`                              | Initiates connection shutdown; harmless after close                                                         |
+| `statistics(): SessionStatistics`            | Native counters plus this session's `bridge_dropped_datagrams`                                              |
+| `transportStatistics(): TransportStatistics` | Live sample with an `available` flag                                                                        |
 
 `send()` returns `'accepted'`, `'size'`, `'queue'`, `'state'`, or `'error'`, matching
 the [C++ send outcomes](api.md#session-operations). Invalid arguments throw.

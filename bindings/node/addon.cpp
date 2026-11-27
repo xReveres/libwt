@@ -918,6 +918,20 @@ napi_value Send(napi_env env, napi_callback_info info)
                      return String(env, ResultName(handle->session->TrySendDatagram(data, size)));
                  });
 }
+napi_value MaxDatagramSize(napi_env env, napi_callback_info info)
+{
+    return Guard(env,
+                 [&]
+                 {
+                     auto args = Args(env, info, 1);
+                     auto handle = UnwrapSession(env, args[0]);
+                     napi_value result;
+                     Check(env, napi_create_double(
+                                    env, static_cast<double>(handle->session->MaxDatagramSize()),
+                                    &result));
+                     return result;
+                 });
+}
 napi_value Close(napi_env env, napi_callback_info info)
 {
     return Guard(env,
@@ -1078,6 +1092,8 @@ napi_value Init(napi_env env, napi_value exports)
         {"reload", nullptr, Reload, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"poll", nullptr, Poll, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"send", nullptr, Send, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"maxDatagramSize", nullptr, MaxDatagramSize, nullptr, nullptr, nullptr, napi_default,
+         nullptr},
         {"close", nullptr, Close, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"statistics", nullptr, ServerStats, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"sessionStatistics", nullptr, SessionStats, nullptr, nullptr, nullptr, napi_default,

@@ -149,6 +149,9 @@ class Session
     bool SendDatagram(const void *data, size_t size);
     // Same operation with a reason for immediate rejection. Accepted is not an ACK.
     DatagramResult TrySendDatagram(const void *data, size_t size);
+    // Largest size TrySendDatagram accepts now; 0 when datagrams are unavailable or the
+    // session is closed. Thread-safe; may change during the session (PMTU, datagram state).
+    size_t MaxDatagramSize() const;
     void Close();
     uint64_t Id() const;
     TransportStatistics GetTransportStatistics() const;

@@ -77,7 +77,9 @@ support. The ordinary aioquic test does not test the browser API.
 
 **Send returns `Size` / `'size'`.** The payload plus its HTTP/3 identifier must fit
 the negotiated datagram limit. The 65,535-byte internal ceiling is not the usable
-network payload size. Reduce the payload; there is no built-in fragmentation API.
+network payload size. `Session::MaxDatagramSize()` / `session.datagrams.maxDatagramSize`
+gives the current limit; it can change during the session (path MTU, datagram state).
+Reduce the payload; there is no built-in fragmentation API.
 
 **Send returns `Queue` / `'queue'`.** Native outstanding sends have a fixed limit
 of 64 per connection, shared with control sends. Apply application pacing or retry

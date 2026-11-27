@@ -66,6 +66,7 @@ constexpr uint64_t WebTransportApplicationErrorFirst = 0x52e4a40fa8db;
 constexpr uint64_t WebTransportApplicationErrorLast = 0x52e5ac983162;
 
 bool ReadVarInt(const uint8_t *data, size_t size, size_t &offset, uint64_t &value);
+size_t VarIntSize(uint64_t value);
 void WriteVarInt(Bytes &out, uint64_t value);
 Bytes Frame(uint64_t type, const Bytes &payload);
 // Clients omit SETTINGS_ENABLE_CONNECT_PROTOCOL.

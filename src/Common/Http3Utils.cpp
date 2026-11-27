@@ -20,11 +20,16 @@ bool ReadVarInt(const uint8_t *data, size_t size, size_t &offset, uint64_t &valu
     return true;
 }
 
+size_t VarIntSize(uint64_t value)
+{
+    return value < 64 ? 1 : value < 16384 ? 2 : value < (uint64_t(1) << 30) ? 4 : 8;
+}
+
 void WriteVarInt(Bytes &out, uint64_t value)
 {
     if (value >= (uint64_t(1) << 62))
         throw std::invalid_argument("QUIC variable integer exceeds 62 bits");
-    size_t length = value < 64 ? 1 : value < 16384 ? 2 : value < (uint64_t(1) << 30) ? 4 : 8;
+    const size_t length = VarIntSize(value);
     const size_t begin = out.size();
     out.resize(begin + length);
     for (size_t i = length; i > 0; --i)

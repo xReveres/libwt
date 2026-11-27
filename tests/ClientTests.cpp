@@ -302,8 +302,17 @@ bool TestDatagramEcho()
         got = WaitUntil(f.ev, [&] { return !f.ev.client_datagrams.empty(); }, 1000);
     }
     CHECK(got);
-    std::lock_guard<std::mutex> lock(f.ev.m);
-    CHECK(f.ev.client_datagrams[0] == "ping");
+    {
+        std::lock_guard<std::mutex> lock(f.ev.m);
+        CHECK(f.ev.client_datagrams[0] == "ping");
+    }
+    const size_t max = s->MaxDatagramSize();
+    CHECK(max > 0);
+    std::vector<uint8_t> payload(max + 1);
+    CHECK(s->TrySendDatagram(payload.data(), max) == DatagramResult::Accepted);
+    CHECK(s->TrySendDatagram(payload.data(), max + 1) == DatagramResult::Size);
+    s->Close();
+    CHECK(s->MaxDatagramSize() == 0);
     return true;
 }
 

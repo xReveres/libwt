@@ -170,6 +170,11 @@ export class Session extends EventEmitter {
   readonly id: bigint;
   readonly request: Request;
   readonly closed: boolean;
+  /**
+   * Datagram limits. `maxDatagramSize` is the largest payload `send()` accepts right now. It can
+   * change during the session and is 0 once closed or when datagrams are unavailable.
+   */
+  readonly datagrams: { readonly maxDatagramSize: number };
   send(data: Buffer): DatagramResult;
   close(): void;
   openBidirectionalStream(): Stream | null;

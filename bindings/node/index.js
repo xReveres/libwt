@@ -56,6 +56,14 @@ class Session extends EventEmitter {
     if (key !== sessionKey) throw new TypeError('Session instances are created by libwt');
     Object.defineProperty(this, 'id', { value: id, enumerable: true });
     Object.defineProperty(this, 'request', { value: Object.freeze(request), enumerable: true });
+    Object.defineProperty(this, 'datagrams', {
+      value: Object.freeze({
+        get maxDatagramSize() {
+          return native.maxDatagramSize(handle);
+        },
+      }),
+      enumerable: true,
+    });
     this.#handle = handle;
     this.#open = open;
   }

@@ -6,6 +6,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
+#include <optional>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
@@ -27,6 +28,7 @@ struct Session::Impl
     std::function<DatagramResult(const void *, size_t)> send;
     std::function<void()> close;
     std::function<TransportStatistics()> transport;
+    std::function<size_t()> datagram_limit;
     std::function<StreamPtr(bool bidirectional)> open;
     Session::StreamHandler stream_handler;
 };
@@ -138,6 +140,9 @@ struct Endpoint
         void Shutdown(uint64_t error);
         void CloseSession(uint64_t id);
         TransportStatistics GetTransportStatistics(uint64_t id);
+        // Largest datagram payload session id can send now; nullopt when it cannot
+        // send datagrams at all. Caller holds send_mutex.
+        std::optional<size_t> DatagramLimitLocked(uint64_t id) const;
         DatagramResult SendDatagram(uint64_t id, const void *data, size_t size,
                                     const std::shared_ptr<detail::SessionCounters> &counters);
         bool Send(Stream &stream, Bytes bytes, QUIC_SEND_FLAGS flags = QUIC_SEND_FLAG_NONE);
