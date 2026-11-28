@@ -1,6 +1,7 @@
 #include "Http3Utils.hpp"
 #include <cstdlib>
 #include <iostream>
+#include <random>
 
 using namespace libwt::detail;
 #define REQUIRE(condition)                                                                         \
@@ -181,6 +182,34 @@ int main()
              {uint64_t(0), uint64_t(0x100), uint64_t(0x10b), WebTransportApplicationErrorFirst - 1,
               WebTransportApplicationErrorLast + 1, UINT64_MAX})
             REQUIRE(!Http3ToWebTransportError(code, value));
+    }
+
+    {
+        // Properties over a fixed-seed random sample: encodings are minimal and invertible,
+        // and the error code mapping is a bijection between 32-bit codes and non-reserved ones.
+        std::mt19937_64 random(1);
+        for (int i = 0; i < 20000; ++i)
+        {
+            const uint64_t value = random() >> (random() % 62 + 2); // Up to 2^62-1.
+            Bytes encoded;
+            WriteVarInt(encoded, value);
+            size_t offset = 0;
+            uint64_t decoded = 0;
+            REQUIRE(encoded.size() == VarIntSize(value));
+            REQUIRE(ReadVarInt(encoded.data(), encoded.size(), offset, decoded));
+            REQUIRE(decoded == value && offset == encoded.size());
+            const auto code = static_cast<uint32_t>(random() >> (random() % 33 + 31));
+            uint32_t back = ~code;
+            REQUIRE(Http3ToWebTransportError(WebTransportErrorToHttp3(code), back) && back == code);
+            const uint64_t http3 = WebTransportApplicationErrorFirst +
+                                   random() % (WebTransportApplicationErrorLast -
+                                               WebTransportApplicationErrorFirst + 1);
+            if ((http3 - 0x21) % 0x1f == 0)
+                REQUIRE(!Http3ToWebTransportError(http3, back));
+            else
+                REQUIRE(Http3ToWebTransportError(http3, back) &&
+                        WebTransportErrorToHttp3(back) == http3);
+        }
     }
 
     Bytes block{0, 0};

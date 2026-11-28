@@ -99,6 +99,26 @@ cmake --preset tsan && cmake --build --preset tsan -j"$(nproc)" && ctest --prese
 Export `ASAN_OPTIONS=detect_leaks=1:abort_on_error=1` and `UBSAN_OPTIONS=print_stacktrace=1`
 when running the Python suite by hand.
 
+### Fuzzing
+
+`LIBWT_BUILD_FUZZERS=ON` builds one target per parser (`fuzz_settings`, `fuzz_stream_header`,
+`fuzz_qpack_request`, `fuzz_qpack_response`, `fuzz_close_capsule`) plus `fuzz_connection`,
+which feeds a sequence of stream and datagram events to `Connection` on a fake MsQuic API
+table and aborts when a buffer or send-queue limit is exceeded or the API is called after
+the connection started closing. With Clang the targets are libFuzzer binaries; combine
+them with `LIBWT_SANITIZE=address`. Seeds are in `fuzz/corpus/<target>` and tokens in
+`fuzz/h3.dict`. CI runs each target for 60 seconds:
+
+```sh
+CC=clang CXX=clang++ cmake -S . -B build/fuzz -DLIBWT_BUILD_FUZZERS=ON -DLIBWT_SANITIZE=address
+cmake --build build/fuzz -j"$(nproc)"
+build/fuzz/fuzz_connection -max_total_time=60 -dict=fuzz/h3.dict fuzz/corpus/fuzz_connection
+```
+
+With another compiler the targets use `fuzz/StandaloneMain.cpp`: they replay the files and
+directories given and, with `-runs=N`, N random mutations of them; a failing input is saved
+as `crash-input`. Add a regression test to `tests/ProtocolTests.cpp` for every crash found.
+
 ### CMake consumers and installation
 
 Check installed-package consumption after native changes:

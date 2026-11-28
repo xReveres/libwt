@@ -152,3 +152,19 @@ jobs:
         run: cmake --build --preset tsan -j4
       - name: CTest protocol and lifecycle
         run: ctest --preset tsan
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      CC: clang
+      CXX: clang++
+    steps:
+      - uses: actions/checkout@v7
+      - name: Configure fuzzers
+        run: cmake -S . -B build/fuzz -DCMAKE_BUILD_TYPE=Debug -DLIBWT_SANITIZE=address -DLIBWT_BUILD_FUZZERS=ON -DLIBWT_BUILD_TESTS=OFF -DLIBWT_BUILD_EXAMPLES=OFF
+      - name: Build fuzzers
+        run: cmake --build build/fuzz -j4
+      - name: Fuzz
+        run: for t in settings stream_header qpack_request qpack_response close_capsule connection; do build/fuzz/fuzz_$t -max_total_time=60 -dict=fuzz/h3.dict fuzz/corpus/fuzz_$t; done
+        env:
+          UBSAN_OPTIONS: print_stacktrace=1
