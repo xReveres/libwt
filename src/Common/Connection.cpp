@@ -38,6 +38,10 @@ const Request &Session::GetRequest() const
 {
     return impl_->request;
 }
+ProtocolVersion Session::GetProtocolVersion() const
+{
+    return impl_->version;
+}
 DatagramResult Session::TrySendDatagram(const void *data, size_t size)
 {
     const auto result = impl_->send(data, size);
@@ -265,6 +269,7 @@ SessionPtr detail::Endpoint::Connection::NewSession(Request incoming)
     auto state = std::make_shared<Session::Impl>();
     state->id = ++owner.next_session;
     state->request = std::move(incoming);
+    state->version = peer_settings.Newest();
     state->total = owner.counters;
     std::weak_ptr<Connection> weak = shared_from_this();
     const auto id = state->id;

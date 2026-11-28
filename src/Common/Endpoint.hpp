@@ -22,6 +22,7 @@ struct Session::Impl
     std::shared_ptr<detail::ServerCounters> total;
     uint64_t id = 0;
     Request request;
+    ProtocolVersion version = ProtocolVersion::Draft02;
     std::mutex handler_mutex;
     Session::DatagramHandler datagram_handler;
     bool closed = false;

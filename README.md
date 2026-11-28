@@ -23,8 +23,8 @@ then handle each accepted session through the C++ callback API or Node.js events
 The native library provides WebTransport **server and client** endpoints and does not provide a general HTTP/3 web
 server. Streams are byte streams without message boundaries; applications frame
 messages themselves (see the [C++ API guide](docs/api.md#streams)). Linux is the only
-platform accepted by the build. The protocol implementation includes draft-02
-and draft-07 WebTransport negotiation; see [architecture and limits](docs/architecture.md).
+platform accepted by the build. The protocol implementation includes drafts 02,
+07 and 14 WebTransport negotiation (Chrome, Firefox and Safari); see [architecture and limits](docs/architecture.md).
 
 ## Quick start
 

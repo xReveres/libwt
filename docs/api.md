@@ -142,6 +142,7 @@ Session operations apply to server and client sessions alike.
 | `void Close()`                                                  | Initiates shutdown of this session's QUIC connection; completion is asynchronous.       |
 | `uint64_t Id() const`                                           | Session identifier assigned by its server; distinct from the QUIC stream ID.            |
 | `const Request &GetRequest() const`                             | Immutable metadata valid while the session object remains alive.                        |
+| `ProtocolVersion GetProtocolVersion() const`                    | `Draft02`, `Draft07` or `Draft14`: the newest draft the peer advertised.                |
 | `void SetDatagramHandler(DatagramHandler handler)`              | Replaces the receive handler; an empty handler disables application delivery.           |
 | `void SetStreamHandler(StreamHandler handler)`                  | Receives client-opened streams; without one they are rejected. See [streams](#streams). |
 | `StreamPtr OpenBidirectionalStream()`                           | Opens a server stream; `nullptr` if the session is closed.                              |
@@ -174,7 +175,7 @@ session because the active connection retains it.
 ## Streams
 
 Sessions carry bidirectional and unidirectional streams alongside datagrams, using
-the HTTP/3 framing of draft-ietf-webtrans-http3 (the same for draft-02 and draft-07).
+the HTTP/3 framing of draft-ietf-webtrans-http3 (the same for drafts 02, 07 and 14).
 Server-opened streams are bidirectional or send-only; client-opened ones are
 bidirectional or receive-only. Install a stream handler in `on_session` so no stream
 is missed; without one, incoming streams are rejected and counted in `streams_rejected`.

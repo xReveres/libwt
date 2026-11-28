@@ -169,6 +169,8 @@ export class Session extends EventEmitter {
   private constructor();
   readonly id: bigint;
   readonly request: Request;
+  /** WebTransport draft negotiated on this session: the newest one the peer advertised. */
+  readonly protocolVersion: 'draft02' | 'draft07' | 'draft14';
   readonly closed: boolean;
   /**
    * Datagram limits. `maxDatagramSize` is the largest payload `send()` accepts right now. It can

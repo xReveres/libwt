@@ -197,6 +197,7 @@ Instances are created by libwt; `new Session()` is unsupported. `Session` extend
 | -------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
 | `id: bigint`                                 | Read-only identity within the endpoint                                                                      |
 | `request: Request`                           | Read-only frozen metadata: `authority`, `path`, `origin`, `peerAddress` strings and `peerPort` number       |
+| `protocolVersion: string`                    | Negotiated WebTransport draft: `draft02`, `draft07` or `draft14`                                            |
 | `closed: boolean`                            | Native close state; can become true before the queued close event is delivered                              |
 | `send(data: Buffer): DatagramResult`         | Copies and queues a payload; accepts a Node `Buffer`                                                        |
 | `datagrams.maxDatagramSize: number`          | Largest payload `send()` accepts now; may change during the session, 0 when closed or datagrams unavailable |

@@ -41,12 +41,20 @@ def mapped(code):
 
 
 class Draft07H3(H3Connection):
-    """Advertises only the draft-07 WebTransport setting (0x2b603743)."""
+    """Advertises only SETTINGS_WEBTRANSPORT_MAX_SESSIONS of draft-07 (0xc671706a)."""
+
+    setting = 0xC671706A
 
     def _get_local_settings(self):
         settings = super()._get_local_settings()
-        settings[0x2B603743] = settings.pop(0x2B603742)
+        settings[self.setting] = settings.pop(0x2B603742)
         return settings
+
+
+class Draft14H3(Draft07H3):
+    """Advertises only SETTINGS_WT_MAX_SESSIONS of draft-14 (0x14e9cd29)."""
+
+    setting = 0x14E9CD29
 
 
 class StreamClient(Client):
@@ -287,6 +295,16 @@ async def case_server_opened(fx, protocol, label):
         check_balanced(session_stats, expect_opened=2, expect_accepted=0)
         assert session_stats["tx"] == "21" and session_stats["rx"] == "5", session_stats
     print(f"PASS {label}: server-opened bidi/uni streams, framing, real ids")
+
+
+async def case_draft02_header(fx):
+    # The server answers sec-webtransport-http3-draft only to a client that sent the draft02 header.
+    for extra, expected in (((), False), (((b"sec-webtransport-http3-draft02", b"1"),), True)):
+        async with fx.connect() as client:
+            _, response = await client.open_session(b"/echo", extra_headers=extra)
+            assert (b":status", b"200") in response.headers, response.headers
+            answered = (b"sec-webtransport-http3-draft", b"draft02") in response.headers
+            assert answered == expected, response.headers
 
 
 async def case_codes(fx):
@@ -563,10 +581,16 @@ async def run(args):
             class Draft07Client(StreamClient):
                 h3_class = Draft07H3
 
+            class Draft14Client(StreamClient):
+                h3_class = Draft14H3
+
             await case_echo(fx, StreamClient, "draft-02 setting")
             await case_echo(fx, Draft07Client, "draft-07 setting")
+            await case_echo(fx, Draft14Client, "draft-14 setting")
             await case_server_opened(fx, StreamClient, "draft-02 setting")
             await case_server_opened(fx, Draft07Client, "draft-07 setting")
+            await case_server_opened(fx, Draft14Client, "draft-14 setting")
+            await case_draft02_header(fx)
             await case_codes(fx)
             await case_send_results(fx)
             await case_paused(fx)

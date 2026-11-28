@@ -49,28 +49,53 @@ int main()
     }
     PeerSettings settings;
     Bytes valid{0x33, 1};
-    WriteVarInt(valid, 0x2b603743);
+    WriteVarInt(valid, WebTransportMaxSessionsDraft07Setting);
     WriteVarInt(valid, 1);
     REQUIRE(ParseSettings(valid.data(), valid.size(), settings));
-    REQUIRE(settings.datagrams && settings.webtransport);
+    REQUIRE(settings.datagrams && settings.versions);
     for (const Bytes &invalid :
          {Bytes{0x33, 1, 0x33, 1}, Bytes{2, 0}, Bytes{8, 2}, Bytes{0x33}, Bytes{0x33, 2}})
         REQUIRE(!ParseSettings(invalid.data(), invalid.size(), settings));
 
-    for (uint64_t draft : {WebTransportDraft02Setting, WebTransportDraft07Setting})
+    for (uint64_t draft : {EnableWebTransportDraft02Setting, WebTransportMaxSessionsDraft07Setting,
+                           WebTransportMaxSessionsDraft14Setting})
     {
         PeerSettings single;
         Bytes only{0x33, 1};
         WriteVarInt(only, draft);
         WriteVarInt(only, 1);
         REQUIRE(ParseSettings(only.data(), only.size(), single));
-        REQUIRE(single.datagrams && single.webtransport);
+        REQUIRE(single.datagrams && single.versions);
+    }
+    for (uint64_t setting :
+         {WebTransportMaxSessionsDraft07Setting, WebTransportMaxSessionsDraft14Setting})
+    {
+        PeerSettings many, zero;
+        Bytes five{0x33, 1}, off{0x33, 1};
+        WriteVarInt(five, setting);
+        WriteVarInt(five, 5);
+        WriteVarInt(off, setting);
+        WriteVarInt(off, 0);
+        REQUIRE(ParseSettings(five.data(), five.size(), many) && many.versions);
+        REQUIRE(ParseSettings(off.data(), off.size(), zero) && !zero.versions);
+    }
+    {
+        PeerSettings both;
+        Bytes two{0x33, 1};
+        WriteVarInt(two, EnableWebTransportDraft02Setting);
+        WriteVarInt(two, 2);
+        REQUIRE(!ParseSettings(two.data(), two.size(), both));
+        Bytes all = Settings(false);
+        all.erase(all.begin(), all.begin() + 3); // Control stream type, frame type and length.
+        REQUIRE(ParseSettings(all.data(), all.size(), both));
+        REQUIRE(both.Has(libwt::ProtocolVersion::Draft02) && both.Has(libwt::ProtocolVersion::Draft07) &&
+                both.Has(libwt::ProtocolVersion::Draft14) && both.Newest() == libwt::ProtocolVersion::Draft14);
     }
     {
         PeerSettings none;
         const Bytes datagrams_only{0x33, 1};
         REQUIRE(ParseSettings(datagrams_only.data(), datagrams_only.size(), none));
-        REQUIRE(none.datagrams && !none.webtransport);
+        REQUIRE(none.datagrams && !none.versions);
     }
 
     // WebTransport stream preamble: 0x41 bidirectional, 0x54 unidirectional, then session id.
@@ -206,13 +231,16 @@ int main()
                                        {long_path, "https://x.test"},
                                        {"/echo", ""}})
     {
-        const auto request = strip(ConnectRequest("example.com:4433", path, origin));
+        const auto request = strip(ConnectRequest("example.com:4433", path, origin, true));
         ConnectHeaders decoded;
         REQUIRE(DecodeConnectHeaders(request.data(), request.size(), 0, decoded));
         REQUIRE(decoded.method == "CONNECT" && decoded.scheme == "https" &&
                 decoded.protocol == "webtransport" && decoded.authority == "example.com:4433");
         REQUIRE(decoded.path == path && decoded.origin == origin && decoded.status == 0);
         REQUIRE(!DecodeResponseHeaders(request.data(), request.size(), 0, decoded));
+        REQUIRE(decoded.draft02);
+        const auto plain = strip(ConnectRequest("example.com:4433", path, origin, false));
+        REQUIRE(DecodeConnectHeaders(plain.data(), plain.size(), 0, decoded) && !decoded.draft02);
     }
     for (unsigned status : {200u, 403u})
     {
@@ -221,6 +249,7 @@ int main()
         REQUIRE(DecodeResponseHeaders(response.data(), response.size(), 0, decoded));
         REQUIRE(decoded.status == status && decoded.method.empty() && decoded.path.empty());
         REQUIRE(!DecodeConnectHeaders(response.data(), response.size(), 0, decoded));
+        REQUIRE(Response(status, true).size() > Response(status).size());
     }
     for (const char *bad : {"99", "600", "2000", "20a", ""})
     {
@@ -253,5 +282,8 @@ int main()
     REQUIRE(has_setting(Settings(true), EnableConnectProtocolSetting));
     REQUIRE(!has_setting(Settings(false), EnableConnectProtocolSetting));
     REQUIRE(has_setting(Settings(false), DatagramSetting));
+    for (uint64_t setting : {EnableWebTransportDraft02Setting, WebTransportMaxSessionsDraft07Setting,
+                             WebTransportMaxSessionsDraft14Setting})
+        REQUIRE(has_setting(Settings(true), setting) && has_setting(Settings(false), setting));
     std::cout << "libwt protocol tests passed\n";
 }

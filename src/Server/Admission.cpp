@@ -19,7 +19,7 @@ void detail::Endpoint::Connection::TryOpen(Stream &stream)
     if (!stream.pending_connect || !settings_received || stream.finished)
         return;
     stream.pending_connect = false;
-    if (!peer_settings.datagrams || !peer_settings.webtransport)
+    if (!peer_settings.datagrams || !peer_settings.versions)
     {
         Reject(stream, 400);
         return;
@@ -59,7 +59,7 @@ void detail::Endpoint::Connection::TryOpen(Stream &stream)
         Reject(stream, 403);
         return;
     }
-    if (!Send(stream, Response(200)))
+    if (!Send(stream, Response(200, stream.headers.draft02)))
         FinishSession();
     else
         Publish(opened);

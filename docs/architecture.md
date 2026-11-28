@@ -90,9 +90,10 @@ Applications do not need to include their headers.
 1. `Connect` validates the configuration and starts the QUIC connection without blocking.
    The leaf certificate is checked by `verify_certificate` when set, otherwise by the system trust store.
 2. The client sends its HTTP/3 SETTINGS, without ENABLE_CONNECT_PROTOCOL.
-3. It waits for the server's SETTINGS, which must confirm WebTransport and datagrams.
+3. It waits for the server's SETTINGS, which must confirm datagrams and at least one
+   WebTransport draft (see [Protocol scope and limits](#protocol-scope-and-limits)).
 4. It sends an extended CONNECT with `:protocol=webtransport`, adding
-   `sec-webtransport-http3-draft02: 1` for draft-02 servers.
+   `sec-webtransport-http3-draft02: 1` only when the server advertised draft-02.
 5. HTTP 200 publishes the session through `on_session`. A handshake, certificate, SETTINGS,
    or non-200 failure calls `on_failure` instead; neither `on_session` nor `on_close` runs.
 6. Datagrams, streams, and close capsules follow the server rules. Server-opened streams reach
@@ -111,8 +112,8 @@ callbacks, and releases MsQuic resources. See [callback rules](api.md#callbacks-
 
 ## Streams
 
-Streams follow draft-ietf-webtrans-http3 framing, identical for draft-02 and
-draft-07. A client bidirectional stream begins with the WEBTRANSPORT_STREAM signal
+Streams follow draft-ietf-webtrans-http3 framing, identical for drafts 02,
+07 and 14. A client bidirectional stream begins with the WEBTRANSPORT_STREAM signal
 `0x41` and a session ID; a unidirectional stream begins with stream type `0x54` and
 a session ID. The ID is the CONNECT stream ID, so it selects the session. Server-opened
 streams write the same prefix before application data. Streams are byte streams with
@@ -135,9 +136,21 @@ See the [C++ API](api.md#streams) for semantics.
 
 - ALPN is `h3`; CONNECT requires `:method=CONNECT`, `:protocol=webtransport`,
   `:scheme=https`, a nonempty authority, and a path beginning with `/`.
-- HTTP datagrams and WebTransport draft-02/draft-07 settings are advertised.
-  A response also carries the draft-02 compatibility header. This is not a claim
-  of support for every WebTransport protocol revision.
+- HTTP datagrams and the WebTransport settings of drafts 02, 07 and 14 are advertised by
+  both sides, each with value 1 (one session per connection). Only the handshake
+  differs between the drafts; streams, capsules and error codes are identical. The
+  newest draft the peer advertised is recorded as `Session::GetProtocolVersion()`.
+  This is not a claim of support for every WebTransport protocol revision.
+
+  | Draft | SETTINGS identifier                               | Value rule     | Used by               |
+  | ----- | ------------------------------------------------- | -------------- | --------------------- |
+  | 02    | `SETTINGS_ENABLE_WEBTRANSPORT` `0x2b603742`       | 0 or 1         | Chrome, Edge, Firefox |
+  | 07    | `SETTINGS_WEBTRANSPORT_MAX_SESSIONS` `0xc671706a` | greater than 0 | Safari                |
+  | 14    | `SETTINGS_WT_MAX_SESSIONS` `0x14e9cd29`           | greater than 0 | Safari                |
+
+  Draft-02 clients send `sec-webtransport-http3-draft02: 1`, and the server then
+  answers `sec-webtransport-http3-draft: draft02`; later drafts use neither header.
+
 - Only one session can be accepted during a connection's lifetime. A further
   CONNECT is reset, including after the first accepted session has ended.
 - Server push and ordinary HTTP request serving are unsupported.

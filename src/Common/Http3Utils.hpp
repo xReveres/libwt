@@ -1,5 +1,6 @@
 #pragma once
 
+#include <libwt/Session.hpp>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -43,8 +44,9 @@ constexpr uint64_t MaxFieldSectionSizeSetting = 6;
 constexpr uint64_t QpackBlockedStreamsSetting = 7;
 constexpr uint64_t EnableConnectProtocolSetting = 8;
 constexpr uint64_t DatagramSetting = 0x33;
-constexpr uint64_t WebTransportDraft02Setting = 0x2b603742;
-constexpr uint64_t WebTransportDraft07Setting = 0x2b603743;
+constexpr uint64_t EnableWebTransportDraft02Setting = 0x2b603742;
+constexpr uint64_t WebTransportMaxSessionsDraft07Setting = 0xc671706a;
+constexpr uint64_t WebTransportMaxSessionsDraft14Setting = 0x14e9cd29;
 constexpr uint8_t QpackSetCapacityZero = 0x20;
 constexpr uint64_t H3NoError = 0x100;
 constexpr uint64_t H3GeneralError = 0x101;
@@ -71,12 +73,14 @@ void WriteVarInt(Bytes &out, uint64_t value);
 Bytes Frame(uint64_t type, const Bytes &payload);
 // Clients omit SETTINGS_ENABLE_CONNECT_PROTOCOL.
 Bytes Settings(bool server = true);
-Bytes Response(unsigned status);
+// draft02 echoes sec-webtransport-http3-draft: draft02 to a draft-02 client.
+Bytes Response(unsigned status, bool draft02 = false);
 // Complete HEADERS frame for an extended CONNECT (:protocol=webtransport); empty origin is omitted.
+// draft02 adds sec-webtransport-http3-draft02: 1 for servers that advertised draft-02.
 Bytes ConnectRequest(const std::string &authority, const std::string &path,
-                     const std::string &origin);
+                     const std::string &origin, bool draft02);
 // WebTransport stream preamble: signal 0x41 (bidirectional) or stream type 0x54
-// (unidirectional) followed by the session ID; identical in draft-02 and draft-07.
+// (unidirectional) followed by the session ID; identical in drafts 02, 07 and 14.
 Bytes StreamHeader(bool bidirectional, uint64_t session_id);
 // False while incomplete; on success offset is past the header.
 bool ParseStreamHeader(const uint8_t *data, size_t size, size_t &offset, uint64_t &type,
@@ -87,7 +91,14 @@ bool Http3ToWebTransportError(uint64_t code, uint32_t &result);
 struct PeerSettings
 {
     bool datagrams = false;
-    bool webtransport = false;
+    unsigned versions = 0; // Bit (1 << ProtocolVersion) per advertised WebTransport draft.
+    bool Has(ProtocolVersion version) const { return versions >> unsigned(version) & 1; }
+    ProtocolVersion Newest() const
+    {
+        return Has(ProtocolVersion::Draft14)   ? ProtocolVersion::Draft14
+               : Has(ProtocolVersion::Draft07) ? ProtocolVersion::Draft07
+                                               : ProtocolVersion::Draft02;
+    }
 };
 bool ParseSettings(const uint8_t *data, size_t size, PeerSettings &settings);
 
@@ -95,6 +106,7 @@ struct ConnectHeaders
 {
     std::string method, scheme, protocol, authority, path, origin;
     unsigned status = 0;
+    bool draft02 = false; // sec-webtransport-http3-draft02: 1
 };
 bool DecodeConnectHeaders(const uint8_t *data, size_t size, uint64_t stream_id,
                           ConnectHeaders &headers);

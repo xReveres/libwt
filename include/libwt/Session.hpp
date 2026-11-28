@@ -45,8 +45,17 @@ struct StreamEvent
 {
     StreamEventType type;
     // WebTransport application error code for Reset/StopSending, when the peer's
-    // HTTP/3 code maps to one (draft-02 and draft-07 use the same mapping).
+    // HTTP/3 code maps to one (drafts 02, 07 and 14 use the same mapping).
     std::optional<uint32_t> error_code;
+};
+
+// WebTransport over HTTP/3 draft negotiated for a session: the newest one the peer
+// advertised in SETTINGS. Chrome, Edge and Firefox speak draft-02, Safari drafts 07-14.
+enum class ProtocolVersion
+{
+    Draft02, // SETTINGS_ENABLE_WEBTRANSPORT (0x2b603742)
+    Draft07, // SETTINGS_WEBTRANSPORT_MAX_SESSIONS (0xc671706a)
+    Draft14  // SETTINGS_WT_MAX_SESSIONS (0x14e9cd29)
 };
 
 struct Request
@@ -160,6 +169,7 @@ class Session
     // Data is borrowed only for the duration of the callback.
     void SetDatagramHandler(DatagramHandler handler);
     const Request &GetRequest() const;
+    ProtocolVersion GetProtocolVersion() const;
     // Without a stream handler, peer-opened streams are rejected (counted in
     // streams_rejected). Set it in on_session so no stream is missed.
     void SetStreamHandler(StreamHandler handler);

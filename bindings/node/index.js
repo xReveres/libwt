@@ -51,11 +51,12 @@ class Stream extends EventEmitter {
 class Session extends EventEmitter {
   #handle;
   #open;
-  constructor(key, id, handle, request, open) {
+  constructor(key, id, handle, request, protocolVersion, open) {
     super();
     if (key !== sessionKey) throw new TypeError('Session instances are created by libwt');
     Object.defineProperty(this, 'id', { value: id, enumerable: true });
     Object.defineProperty(this, 'request', { value: Object.freeze(request), enumerable: true });
+    Object.defineProperty(this, 'protocolVersion', { value: protocolVersion, enumerable: true });
     Object.defineProperty(this, 'datagrams', {
       value: Object.freeze({
         get maxDatagramSize() {
@@ -138,6 +139,7 @@ class Endpoint extends EventEmitter {
               event.id,
               event.handle,
               event.request,
+              event.protocolVersion,
               this.#openStream,
             );
             this.#sessions.set(event.id, session);

@@ -86,6 +86,7 @@ class Client(QuicConnectionProtocol):
         fragmented=False,
         origin=b"https://localhost",
         authority=b"localhost",
+        extra_headers=(),
     ):
         stream = self._quic.get_next_available_stream_id()
         headers = [
@@ -97,6 +98,7 @@ class Client(QuicConnectionProtocol):
         ]
         if origin is not None:
             headers.append((b"origin", origin))
+        headers.extend(extra_headers)
         if fragmented:
             captured = []
             original = self._quic.send_stream_data

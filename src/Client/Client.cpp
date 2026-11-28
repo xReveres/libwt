@@ -91,7 +91,8 @@ bool detail::Endpoint::Connection::SendConnect()
     Track(stream);
     if (QUIC_FAILED(owner.api->StreamStart(stream->handle, QUIC_STREAM_START_FLAG_IMMEDIATE)))
         return false;
-    return Send(*stream, ConnectRequest(authority, path, origin));
+    return Send(*stream, ConnectRequest(authority, path, origin,
+                                        peer_settings.Has(ProtocolVersion::Draft02)));
 }
 
 void detail::Endpoint::Connection::OnResponse(Stream &stream)

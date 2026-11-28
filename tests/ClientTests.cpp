@@ -281,6 +281,8 @@ bool TestConnect()
     const Request &sr = f.ev.server_session->GetRequest();
     CHECK(sr.path == "/chat/room");
     CHECK(sr.origin == "https://example.test");
+    CHECK(f.ev.client_session->GetProtocolVersion() == ProtocolVersion::Draft14);
+    CHECK(f.ev.server_session->GetProtocolVersion() == ProtocolVersion::Draft14);
     CHECK(f.ev.c_fail == 0);
     return true;
 }

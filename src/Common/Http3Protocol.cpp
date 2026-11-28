@@ -140,7 +140,7 @@ void detail::Endpoint::Connection::Process(Stream &stream)
                 settings_received = true;
                 if (client)
                 {
-                    if (!peer_settings.datagrams || !peer_settings.webtransport)
+                    if (!peer_settings.datagrams || !peer_settings.versions)
                         Fail("server does not support WebTransport with datagrams");
                     else if (!SendConnect())
                         Fail("cannot open the CONNECT stream");

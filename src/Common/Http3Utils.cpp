@@ -57,8 +57,9 @@ Bytes Settings(bool server)
                          {MaxFieldSectionSizeSetting, MaxHeadersBytes},
                          {EnableConnectProtocolSetting, 1},
                          {DatagramSetting, 1},
-                         {WebTransportDraft02Setting, 1},
-                         {WebTransportDraft07Setting, 1}})
+                         {EnableWebTransportDraft02Setting, 1},
+                         {WebTransportMaxSessionsDraft07Setting, 1},
+                         {WebTransportMaxSessionsDraft14Setting, 1}})
     {
         if (!server && setting.first == EnableConnectProtocolSetting)
             continue;
@@ -115,7 +116,7 @@ void WriteLiteral(Bytes &out, const std::string &name, const std::string &value)
 }
 } // namespace
 
-Bytes Response(unsigned status)
+Bytes Response(unsigned status, bool draft02)
 {
     // QPACK without dynamic entries: Required Insert Count=0, Delta Base=0.
     Bytes block{0, 0};
@@ -123,13 +124,13 @@ Bytes Response(unsigned status)
         block.push_back(0xd9); // Static table index 25: :status=200.
     else
         WriteNameRef(block, 24, std::to_string(status)); // Static index 24 (:status).
-    // draft-02 compatibility; harmless for draft-07 clients.
-    WriteLiteral(block, "sec-webtransport-http3-draft", "draft02");
+    if (draft02)
+        WriteLiteral(block, "sec-webtransport-http3-draft", "draft02");
     return Frame(HeadersFrame, block);
 }
 
 Bytes ConnectRequest(const std::string &authority, const std::string &path,
-                     const std::string &origin)
+                     const std::string &origin, bool draft02)
 {
     Bytes block{0, 0};
     block.push_back(0xc0 | 15); // Static index 15: :method=CONNECT.
@@ -139,8 +140,8 @@ Bytes ConnectRequest(const std::string &authority, const std::string &path,
     WriteLiteral(block, ":protocol", "webtransport");
     if (!origin.empty())
         WriteNameRef(block, 90, origin); // Static index 90: origin.
-    // draft-02 server compatibility.
-    WriteLiteral(block, "sec-webtransport-http3-draft02", "1");
+    if (draft02)
+        WriteLiteral(block, "sec-webtransport-http3-draft02", "1");
     return Frame(HeadersFrame, block);
 }
 
@@ -190,13 +191,18 @@ bool ParseSettings(const uint8_t *data, size_t size, PeerSettings &settings)
         if (id >= ReservedHttp2SettingFirst && id <= ReservedHttp2SettingLast)
             return false;
         if ((id == EnableConnectProtocolSetting || id == DatagramSetting ||
-             id == WebTransportDraft02Setting) &&
+             id == EnableWebTransportDraft02Setting) &&
             value > 1)
             return false;
         if (id == DatagramSetting)
             settings.datagrams = value == 1;
-        if (id == WebTransportDraft02Setting || id == WebTransportDraft07Setting)
-            settings.webtransport |= value > 0;
+        if (value > 0)
+            for (const auto &[setting, version] :
+                 {std::pair{EnableWebTransportDraft02Setting, ProtocolVersion::Draft02},
+                  {WebTransportMaxSessionsDraft07Setting, ProtocolVersion::Draft07},
+                  {WebTransportMaxSessionsDraft14Setting, ProtocolVersion::Draft14}})
+                if (id == setting)
+                    settings.versions |= 1u << unsigned(version);
     }
     return true;
 }

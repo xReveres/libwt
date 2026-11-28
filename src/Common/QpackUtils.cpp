@@ -96,6 +96,8 @@ int Header(void *context, lsxpack_header *header)
                 name == "keep-alive" || name == "proxy-connection" ||
                 (name == "te" && value != "trailers"))
                 return -1;
+            if (name == "sec-webtransport-http3-draft02")
+                d.headers.draft02 = value == "1";
             if (name == "origin")
             {
                 if (value.empty() || !d.headers.origin.empty())

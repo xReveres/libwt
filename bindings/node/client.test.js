@@ -141,6 +141,8 @@ test('connect delivers sessions with the request on both sides', async (t) => {
   assert.equal(ss.request.path, '/echo');
   assert.equal(ss.request.origin, 'https://example.test');
   assert.equal(ss.request.authority, `127.0.0.1:${port}`);
+  assert.equal(cs.protocolVersion, 'draft14');
+  assert.equal(ss.protocolVersion, 'draft14');
   assert.equal(cs.closed, false);
 });
 

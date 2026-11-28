@@ -137,6 +137,13 @@ void SetBool(napi_env env, napi_value object, const char *key, bool value)
     Set(env, object, key, result);
 }
 napi_value Object(napi_env env);
+const char *ProtocolVersionName(libwt::ProtocolVersion version)
+{
+    return version == libwt::ProtocolVersion::Draft14   ? "draft14"
+           : version == libwt::ProtocolVersion::Draft07 ? "draft07"
+                                                        : "draft02";
+}
+
 napi_value RequestValue(napi_env env, const libwt::Request &request)
 {
     auto value = Object(env);
@@ -894,6 +901,9 @@ napi_value Poll(napi_env env, napi_callback_info info)
                         Set(env, item, "handle", WrapSession(env, event.handle));
                         Set(env, item, "request",
                             RequestValue(env, event.handle->session->GetRequest()));
+                        Set(env, item, "protocolVersion",
+                            String(env, ProtocolVersionName(
+                                            event.handle->session->GetProtocolVersion())));
                     }
                 }
                 Check(env, napi_set_element(env, array, index++, item));

@@ -43,7 +43,7 @@ struct ServerTestAccess
             std::make_shared<Server::Impl::Connection>(owner, reinterpret_cast<HQUIC>(0x1));
         connection->settings_received = true;
         connection->peer_settings.datagrams = true;
-        connection->peer_settings.webtransport = true;
+        connection->peer_settings.versions = 1;
         Server::Impl::Stream stream;
         stream.handle = reinterpret_cast<HQUIC>(0x2);
         stream.id = 0;
