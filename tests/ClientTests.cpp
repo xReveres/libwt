@@ -803,6 +803,65 @@ bool TestDestroyWhileOpen()
     CHECK(WaitUntil(f.ev, [&] { return f.ev.s_close == 1; }));
     return true;
 }
+
+// Clients with equal MsQuic settings share one registration and configuration; creating,
+// connecting and closing them from several threads must work, and each connection must
+// still be verified.
+bool TestSharedClients()
+{
+    Fixture f;
+    CHECK(f.StartServer());
+    constexpr int kClients = 6; // The last one differs in idle timeout: a separate bundle.
+    std::atomic<int> verified{0}, echoed{0}, failed{0};
+    std::vector<std::thread> threads;
+    for (int i = 0; i < kClients; ++i)
+        threads.emplace_back([&, i] {
+            auto config = f.MakeConfig(f.port);
+            if (i == kClients - 1)
+                config.idle_timeout_ms = 20000;
+            config.verify_certificate = [&](const uint8_t *, size_t) {
+                ++verified;
+                return true;
+            };
+            std::mutex m;
+            std::condition_variable cv;
+            SessionPtr session;
+            config.on_session = [&](const SessionPtr &s) {
+                s->SetDatagramHandler([&](Session &, const uint8_t *, size_t) {
+                    ++echoed;
+                    std::lock_guard<std::mutex> lock(m);
+                    cv.notify_all();
+                });
+                std::lock_guard<std::mutex> lock(m);
+                session = s;
+                cv.notify_all();
+            };
+            Client client(std::move(config));
+            std::string error;
+            std::unique_lock<std::mutex> lock(m);
+            if (!client.Connect(error) ||
+                !cv.wait_for(lock, std::chrono::milliseconds(kWaitMs), [&] { return !!session; }))
+            {
+                ++failed;
+                return;
+            }
+            lock.unlock();
+            session->SendDatagram("hi", 2);
+            lock.lock();
+            if (!cv.wait_for(lock, std::chrono::milliseconds(kWaitMs), [&] { return echoed >= 1; }))
+                ++failed;
+            lock.unlock();
+            client.Close();
+        });
+    for (auto &thread : threads)
+        thread.join();
+    CHECK(failed == 0);
+    CHECK(verified == kClients);
+    // The bundle is released with the last client; a new one starts afresh.
+    CHECK(f.Connect(f.MakeConfig(f.port)));
+    CHECK(WaitUntil(f.ev, [&] { return f.ev.c_session == 1; }));
+    return true;
+}
 } // namespace
 
 int main()
@@ -835,6 +894,7 @@ int main()
         {"handshake timeout", TestHandshakeTimeout},
         {"connect twice / invalid url", TestConnectTwiceAndInvalid},
         {"destroy while open", TestDestroyWhileOpen},
+        {"shared clients", TestSharedClients},
     };
     int failed = 0;
     for (const Test &t : tests)

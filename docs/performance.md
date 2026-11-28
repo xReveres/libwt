@@ -49,21 +49,21 @@ datagrams in flight at once, not the unloaded RTT.
 Median of 3 runs (range in parentheses). The machine was shared with other builds and test runs, so
 the first run is the noisiest.
 
-| Scenario                        | Result                                                                       |
-| ------------------------------- | ---------------------------------------------------------------------------- |
-| Datagram throughput, 64 B       | 269k datagrams/s (239k-276k), 0 % loss                                       |
-| Datagram throughput, 512 B      | 168k datagrams/s (159k-179k), 0 % loss                                       |
-| Datagram throughput, 1200 B     | 103k datagrams/s (102k-103k), 0 % loss                                       |
-| Datagram echo RTT, 1 session    | p50 131 us (131-134), p99 230 us (204-247), p99.9 340 us (314-368)           |
-| Datagram echo RTT, 100 sessions | p50 1.12 ms (1.07-1.30), p99 2.38 ms (2.11-3.40), p99.9 3.98 ms (2.68-5.62)  |
-| Stream bulk, 1 stream           | 9.17 Gbit/s (8.86-9.29)                                                      |
-| Stream bulk, 16 streams         | 7.83 Gbit/s (7.83-9.54)                                                      |
-| Short streams, concurrency 1    | 6.4k streams/s (6.4k-6.8k)                                                   |
-| Short streams, concurrency 16   | 66.9k streams/s (55.9k-69.7k)                                                |
-| Session setup, 1 worker         | 95 sessions/s (49-98); p50 6.5 ms, p99 8.5 ms (first run: 10.4 / 21.4 ms)    |
-| Session setup, 8 workers        | 846 sessions/s (309-918); p50 6.1 ms, p99 9.4 ms (first run: 13.0 / 33.2 ms) |
-| Idle sessions, 1000             | server 27 KB/session (26-27); client 722 KB/session (719-724)                |
-| Idle sessions, 10000 (one run)  | server 32 KB/session; client 796 KB/session                                  |
+| Scenario                        | Result                                                                                                       |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| Datagram throughput, 64 B       | 269k datagrams/s (239k-276k), 0 % loss                                                                       |
+| Datagram throughput, 512 B      | 168k datagrams/s (159k-179k), 0 % loss                                                                       |
+| Datagram throughput, 1200 B     | 103k datagrams/s (102k-103k), 0 % loss                                                                       |
+| Datagram echo RTT, 1 session    | p50 131 us (131-134), p99 230 us (204-247), p99.9 340 us (314-368)                                           |
+| Datagram echo RTT, 100 sessions | p50 1.12 ms (1.07-1.30), p99 2.38 ms (2.11-3.40), p99.9 3.98 ms (2.68-5.62)                                  |
+| Stream bulk, 1 stream           | 9.17 Gbit/s (8.86-9.29)                                                                                      |
+| Stream bulk, 16 streams         | 7.83 Gbit/s (7.83-9.54)                                                                                      |
+| Short streams, concurrency 1    | 6.4k streams/s (6.4k-6.8k)                                                                                   |
+| Short streams, concurrency 16   | 66.9k streams/s (55.9k-69.7k)                                                                                |
+| Session setup, 1 worker         | 95 sessions/s (49-98); p50 6.5 ms, p99 8.5 ms (first run: 10.4 / 21.4 ms)                                    |
+| Session setup, 8 workers        | 846 sessions/s (309-918); p50 6.1 ms, p99 9.4 ms (first run: 13.0 / 33.2 ms)                                 |
+| Idle sessions, 1000             | server 83-103 KB/session; client 114-145 KB/session; 27 threads (was server 36-41, client 797, 1027 threads) |
+| Idle sessions, 10000 (one run)  | server 32 KB/session; client 796 KB/session                                                                  |
 
 Loopback on WSL2 is not a network: there is no loss, no reordering and no realistic RTT, so the
 numbers serve for comparison between libwt versions on the same hardware, not as a prediction for

@@ -219,7 +219,9 @@ struct Endpoint
     // MsQuicOpen2 + RegistrationOpen.
     bool Open(std::string &error);
     std::vector<std::shared_ptr<Connection>> Snapshot();
-    // Shuts down every connection, waits for their callbacks, then releases MsQuic.
+    // Shuts down every connection and waits for their callbacks.
+    void Drain();
+    // Drain, then closes configuration, registration and API (Server; a Client shares them).
     void Close();
 };
 } // namespace detail

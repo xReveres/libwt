@@ -1,17 +1,57 @@
 #include "Endpoint.hpp"
 #include <libwt/Client.hpp>
+#include <map>
 #include <optional>
+#include <tuple>
 
 namespace libwt
 {
 using namespace detail;
 
+namespace
+{
+// MsQuic API, registration and client configuration (which loads the system CA store,
+// ~600 KB) shared by every Client whose MsQuic-relevant settings are equal.
+struct Shared
+{
+    const QUIC_API_TABLE *api = nullptr;
+    HQUIC registration = nullptr;
+    HQUIC configuration = nullptr;
+    ~Shared()
+    {
+        if (configuration)
+            api->ConfigurationClose(configuration);
+        if (registration)
+            api->RegistrationClose(registration);
+        if (api)
+            MsQuicClose(api);
+    }
+};
+
+// idle_timeout_ms, handshake_timeout_ms, max_incoming_bidirectional/unidirectional_streams
+// and whether verify_certificate is set: everything the configuration is built from.
+using Key = std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, bool>;
+std::mutex shared_mutex;
+std::map<Key, std::weak_ptr<Shared>> shared_cache;
+} // namespace
+
 struct Client::Impl : detail::Endpoint
 {
     ClientConfig config;
+    std::shared_ptr<Shared> shared;
 
     explicit Impl(ClientConfig value) : config(std::move(value)) {}
     ~Impl() override { Close(); }
+    // Only this client's connections; the shared MsQuic state outlives it if others use it.
+    void Close()
+    {
+        Drain();
+        api = nullptr;
+        registration = nullptr;
+        configuration = nullptr;
+        shared.reset();
+    }
+    bool Acquire(std::string &error);
     const EndpointConfig &Config() const override { return config; }
     bool VerifyCertificate(const uint8_t *der, size_t size) override
     {
@@ -147,6 +187,50 @@ void detail::Endpoint::Connection::Fail(std::string reason)
     Shutdown(H3NoError);
 }
 
+bool Client::Impl::Acquire(std::string &error)
+{
+    const Key key{config.idle_timeout_ms, config.handshake_timeout_ms,
+                  config.max_incoming_bidirectional_streams,
+                  config.max_incoming_unidirectional_streams, !!config.verify_certificate};
+    std::lock_guard<std::mutex> lock(shared_mutex);
+    shared = shared_cache[key].lock();
+    if (!shared)
+    {
+        auto created = std::make_shared<Shared>();
+        if (!Open(error)) // Opens api and registration into this endpoint.
+            return false;
+        created->api = api;
+        created->registration = registration;
+        auto settings = Settings();
+        settings.PeerBidiStreamCount = config.max_incoming_bidirectional_streams;
+        QUIC_BUFFER alpn{2, reinterpret_cast<uint8_t *>(const_cast<char *>("h3"))};
+        QUIC_CREDENTIAL_CONFIG credentials{};
+        credentials.Type = QUIC_CREDENTIAL_TYPE_NONE;
+        credentials.Flags = QUIC_CREDENTIAL_FLAG_CLIENT;
+        if (config.verify_certificate)
+            credentials.Flags |= QUIC_CREDENTIAL_FLAG_NO_CERTIFICATE_VALIDATION |
+                                 QUIC_CREDENTIAL_FLAG_INDICATE_CERTIFICATE_RECEIVED |
+                                 QUIC_CREDENTIAL_FLAG_USE_PORTABLE_CERTIFICATES;
+        auto status = api->ConfigurationOpen(registration, &alpn, 1, &settings, sizeof(settings),
+                                             nullptr, &created->configuration);
+        if (QUIC_SUCCEEDED(status))
+            status = api->ConfigurationLoadCredential(created->configuration, &credentials);
+        if (QUIC_FAILED(status))
+        {
+            error = "MsQuic TLS configuration failed: " + std::to_string(status);
+            api = nullptr;
+            registration = nullptr;
+            return false; // ~Shared closes whatever was opened.
+        }
+        shared = created;
+        shared_cache[key] = created;
+    }
+    api = shared->api;
+    registration = shared->registration;
+    configuration = shared->configuration;
+    return true;
+}
+
 Client::Client(ClientConfig config) : impl_(std::make_unique<Impl>(std::move(config))) {}
 Client::~Client() = default;
 void Client::Close()
@@ -172,31 +256,8 @@ bool Client::Connect(std::string &error)
         error = "Invalid URL: expected https://host[:port]/path";
     if (error.empty() && !c.config.stream_send_queue_bytes)
         error = "A positive stream send queue is required";
-    if (error.empty() && !c.api && !c.Open(error))
+    if (error.empty() && !c.configuration && !c.Acquire(error))
         error = error.empty() ? "MsQuic initialization failed" : error;
-    if (error.empty() && !c.configuration)
-    {
-        auto settings = c.Settings();
-        settings.PeerBidiStreamCount = c.config.max_incoming_bidirectional_streams;
-        QUIC_BUFFER alpn{2, reinterpret_cast<uint8_t *>(const_cast<char *>("h3"))};
-        QUIC_CREDENTIAL_CONFIG credentials{};
-        credentials.Type = QUIC_CREDENTIAL_TYPE_NONE;
-        credentials.Flags = QUIC_CREDENTIAL_FLAG_CLIENT;
-        if (c.config.verify_certificate)
-            credentials.Flags |= QUIC_CREDENTIAL_FLAG_NO_CERTIFICATE_VALIDATION |
-                                 QUIC_CREDENTIAL_FLAG_INDICATE_CERTIFICATE_RECEIVED |
-                                 QUIC_CREDENTIAL_FLAG_USE_PORTABLE_CERTIFICATES;
-        auto status = c.api->ConfigurationOpen(c.registration, &alpn, 1, &settings,
-                                               sizeof(settings), nullptr, &c.configuration);
-        if (QUIC_SUCCEEDED(status))
-            status = c.api->ConfigurationLoadCredential(c.configuration, &credentials);
-        if (QUIC_FAILED(status))
-        {
-            if (c.configuration)
-                c.api->ConfigurationClose(std::exchange(c.configuration, nullptr));
-            error = "MsQuic TLS configuration failed: " + std::to_string(status);
-        }
-    }
     if (!error.empty())
     {
         c.Log(LogLevel::Error, error);

@@ -115,7 +115,10 @@ connection shutdown or server destruction, preserving counters and request metad
 
 Native callbacks run on transport threads. Callbacks for different connections may
 run concurrently. `Stop()` stops admission, shuts down connections, waits for
-callbacks, and releases MsQuic resources. See [callback rules](api.md#callbacks-and-threading).
+callbacks, and releases MsQuic resources. Clients with equal MsQuic settings share one
+process-wide, reference-counted API, registration, and configuration (the system CA store is
+loaded once); `Client::Close()` drains only its own connections, and the last client releases
+the shared state. See [callback rules](api.md#callbacks-and-threading).
 
 ## Streams
 

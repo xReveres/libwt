@@ -80,7 +80,7 @@ std::vector<std::shared_ptr<Endpoint::Connection>> Endpoint::Snapshot()
     return active;
 }
 
-void Endpoint::Close()
+void Endpoint::Drain()
 {
     auto active = Snapshot();
     for (auto &connection : active)
@@ -95,7 +95,11 @@ void Endpoint::Close()
         std::unique_lock<std::mutex> lock(connections_mutex);
         connections_changed.wait(lock, [this] { return connections.empty(); });
     }
-    active.clear();
+}
+
+void Endpoint::Close()
+{
+    Drain();
     if (configuration)
     {
         api->ConfigurationClose(configuration);
