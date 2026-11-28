@@ -21,6 +21,8 @@ jobs:
           npm ci
       - name: Format check
         run: npm run format:check
+      - name: Package versions
+        run: python3 scripts/version.py
       - name: Configure native
         run: cmake --preset default
       - name: Build native

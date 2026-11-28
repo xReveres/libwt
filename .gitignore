@@ -5,3 +5,8 @@ node_modules/
 /plans/
 __pycache__/
 *.pyc
+/bindings/node/LICENSE
+/bindings/node/THIRD_PARTY.md
+/bindings/node/npm/*/LICENSE
+/bindings/node/npm/*/THIRD_PARTY.md
+/bindings/node/npm/*/*.node

@@ -1,0 +1,31 @@
+{
+  "name": "libwt-linux-arm64-gnu",
+  "version": "0.1.0",
+  "description": "libwt native addon for Linux arm64 (glibc)",
+  "license": "BSD-3-Clause",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/xReveres/libwt.git"
+  },
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "libc": [
+    "glibc"
+  ],
+  "main": "wt_node.node",
+  "files": [
+    "wt_node.node",
+    "LICENSE",
+    "THIRD_PARTY.md"
+  ],
+  "scripts": {
+    "prepack": "cp ../../../../LICENSE ../../../../THIRD_PARTY.md ."
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

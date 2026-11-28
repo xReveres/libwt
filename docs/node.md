@@ -1,8 +1,5 @@
 # Node.js API
 
-Build with `LIBWT_BUILD_NODE=ON` or the `node` preset before requiring
-`bindings/node`. The binding is a local CommonJS package named `libwt-local`, marked
-`private: true`; there is no npm publication or prebuilt binary installation flow.
 TypeScript declarations are in [`index.d.ts`](../bindings/node/index.d.ts).
 The module exports `Server` for accepting sessions and `Client` for opening them; both
 produce the same `Session` objects. The API mirrors the browser's
@@ -10,6 +7,33 @@ produce the same `Session` objects. The API mirrors the browser's
 WHATWG streams and `WebTransportError`, so client code can be shared between a browser and
 Node.js. Events remain only where browsers have no counterpart: `Server` emits `'session'`
 and `'log'`, `Client` emits `'log'`. Requires Node.js 20 or newer.
+
+## Installation
+
+```sh
+npm install libwt
+```
+
+The package works from CommonJS (`require('libwt')`) and ES modules (`import { Server } from
+'libwt'`). The native addon is a single self-contained file (libwt, MsQuic and OpenSSL
+statically linked, their symbols hidden) delivered by a platform package that npm picks
+through `optionalDependencies`, so there are no install scripts and no downloads:
+
+| Package                 | Platform                                   |
+| ----------------------- | ------------------------------------------ |
+| `libwt-linux-x64-gnu`   | Linux x64, glibc 2.28 or newer, Node 20+   |
+| `libwt-linux-arm64-gnu` | Linux arm64, glibc 2.28 or newer, Node 20+ |
+
+The addon uses Node-API 8, so one binary serves every supported Node.js version. On any
+other platform (macOS, Windows, Alpine/musl), build from source and set
+[`LIBWT_NODE_ADDON`](#environment-variable).
+
+### Building from source
+
+Build with `LIBWT_BUILD_NODE=ON` or the `node` preset and require `bindings/node` from the
+checkout. For a self-contained addon like the published one, use the `prebuild` preset
+(`cmake --preset prebuild && cmake --build --preset prebuild`); the result is
+`build/prebuild/bindings/node/wt_node.node`.
 
 ## Example
 
@@ -74,8 +98,9 @@ LIBWT_NODE_ADDON="$PWD/build/custom/bindings/node/wt_node.node" \
   node examples/node-echo.js 4433 build/certs/cert.pem build/certs/key.pem
 ```
 
-Without it, the loader uses `build/bindings/node/wt_node.node` relative to the
-repository layout. This variable changes addon discovery, not shared-library
+Without it, the loader uses the `libwt-<platform>` package installed for the current
+platform, then `build/bindings/node/wt_node.node` relative to the repository layout, and
+otherwise throws an error listing the supported platforms. This variable changes addon discovery, not shared-library
 resolution. No other libwt runtime environment variables are read by the binding.
 
 ## Server

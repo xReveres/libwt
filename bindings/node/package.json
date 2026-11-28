@@ -1,11 +1,46 @@
 {
-  "name": "libwt-local",
+  "name": "libwt",
   "version": "0.1.0",
+  "description": "WebTransport server and client for Node.js (HTTP/3 over MsQuic) with prebuilt binaries",
   "license": "BSD-3-Clause",
-  "private": true,
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/xReveres/libwt.git",
+    "directory": "bindings/node"
+  },
+  "keywords": [
+    "webtransport",
+    "http3",
+    "quic",
+    "datagram"
+  ],
   "main": "index.js",
   "types": "index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.mjs",
+      "require": "./index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "index.mjs",
+    "index.d.ts",
+    "README.md",
+    "LICENSE",
+    "THIRD_PARTY.md"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "optionalDependencies": {
+    "libwt-linux-x64-gnu": "0.1.0",
+    "libwt-linux-arm64-gnu": "0.1.0"
+  },
   "scripts": {
-    "test": "node --test test.js client.test.js"
+    "test": "node --test test.js client.test.js",
+    "prepack": "cp ../../LICENSE ../../THIRD_PARTY.md ."
   }
 }

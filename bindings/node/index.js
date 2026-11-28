@@ -1,9 +1,32 @@
 'use strict';
 const { EventEmitter } = require('node:events');
 const path = require('node:path');
-const native = require(
-  process.env.LIBWT_NODE_ADDON || path.join(__dirname, '../../build/bindings/node/wt_node.node'),
-);
+
+// Addon lookup: LIBWT_NODE_ADDON, then the libwt-<platform> package, then the build tree.
+const platforms = ['linux-x64-gnu', 'linux-arm64-gnu'];
+function loadAddon() {
+  if (process.env.LIBWT_NODE_ADDON) return require(process.env.LIBWT_NODE_ADDON);
+  const glibc = process.report?.getReport().header.glibcVersionRuntime;
+  const platform = `${process.platform}-${process.arch}${glibc ? '-gnu' : ''}`;
+  let failure;
+  if (platforms.includes(platform)) {
+    try {
+      return require(`libwt-${platform}`);
+    } catch (error) {
+      failure = error;
+    }
+  }
+  try {
+    return require(path.join(__dirname, '../../build/bindings/node/wt_node.node'));
+  } catch (error) {
+    throw new Error(
+      `libwt: no native addon for ${platform}. Supported platforms: ${platforms.join(', ')}. ` +
+        'Build from source and set LIBWT_NODE_ADDON (see docs/node.md).',
+      { cause: failure ?? error },
+    );
+  }
+}
+const native = loadAddon();
 
 const sessionKey = Symbol('libwt session');
 const streamKey = Symbol('libwt stream');

@@ -28,6 +28,18 @@
       }
     },
     {
+      "name": "prebuild",
+      "inherits": "default",
+      "binaryDir": "${sourceDir}/build/prebuild",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "LIBWT_BUILD_NODE": "ON",
+        "LIBWT_SHARED": "OFF",
+        "LIBWT_BUILD_TESTS": "OFF",
+        "LIBWT_BUILD_EXAMPLES": "OFF"
+      }
+    },
+    {
       "name": "asan",
       "inherits": "default",
       "binaryDir": "${sourceDir}/build/asan",
@@ -56,6 +68,10 @@
     {
       "name": "static",
       "configurePreset": "static"
+    },
+    {
+      "name": "prebuild",
+      "configurePreset": "prebuild"
     },
     {
       "name": "asan",
