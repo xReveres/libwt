@@ -870,6 +870,18 @@ bool TestDestroyWhileOpen()
     return true;
 }
 
+// Closing a client that is still handshaking must not wait for a handshake timeout.
+bool TestCloseWhileConnecting()
+{
+    Fixture f;
+    CHECK(f.StartServer());
+    CHECK(f.Connect(f.MakeConfig(f.port)));
+    const auto start = std::chrono::steady_clock::now();
+    f.client->Close();
+    CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(1));
+    return true;
+}
+
 // Clients with equal MsQuic settings share one registration and configuration; creating,
 // connecting and closing them from several threads must work, and each connection must
 // still be verified.
@@ -961,6 +973,7 @@ int main()
         {"handshake timeout", TestHandshakeTimeout},
         {"connect twice / invalid url", TestConnectTwiceAndInvalid},
         {"destroy while open", TestDestroyWhileOpen},
+        {"close while connecting", TestCloseWhileConnecting},
         {"shared clients", TestSharedClients},
     };
     int failed = 0;

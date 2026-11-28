@@ -124,6 +124,7 @@ struct Endpoint
         HQUIC handle;
         std::mutex send_mutex;
         bool closing = false;
+        std::atomic<bool> connected{false}; // Handshake done; until then shutdown is silent.
         bool session_active = false;
         bool session_used = false;
         std::atomic<bool> going_away{false}; // Server: GOAWAY sent; new CONNECTs are rejected.

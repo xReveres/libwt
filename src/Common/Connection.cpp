@@ -92,7 +92,10 @@ bool detail::Endpoint::Connection::ShutdownLocked(uint64_t error)
             ++owner.counters->protocol_errors;
             Cause(SessionCloseCause::ProtocolError, 0, {}, error);
         }
-        owner.api->ConnectionShutdown(handle, QUIC_CONNECTION_SHUTDOWN_FLAG_NONE, error);
+        owner.api->ConnectionShutdown(handle,
+                                      connected ? QUIC_CONNECTION_SHUTDOWN_FLAG_NONE
+                                                : QUIC_CONNECTION_SHUTDOWN_FLAG_SILENT,
+                                      error);
         return error != H3NoError;
     }
     return false;
@@ -920,6 +923,7 @@ QUIC_STATUS detail::Endpoint::Connection::OnEvent(QUIC_CONNECTION_EVENT &event)
     {
     case QUIC_CONNECTION_EVENT_CONNECTED:
         ++owner.counters->connections_connected;
+        connected = true;
         if (!StartControl())
             Shutdown(H3GeneralError);
         break;

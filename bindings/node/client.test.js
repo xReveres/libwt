@@ -688,8 +688,10 @@ test('close() before the session exists rejects connect()', async (t) => {
   const client = makeClient(t, port);
   const connecting = client.connect();
   const rejected = assert.rejects(connecting, WebTransportError);
+  const start = Date.now();
   await client.close();
   await rejected;
+  assert.ok(Date.now() - start < 1000, 'close() must not wait for a handshake timeout');
 });
 
 test('configuration validation rejects connect() without a WebTransportError', async () => {
