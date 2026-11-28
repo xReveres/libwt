@@ -17,9 +17,10 @@ from aioquic.quic.events import ConnectionTerminated
 from InteropTest import Client, certificate, wait_log
 
 
-async def run(server_path=None):
+async def run(server_path=None, build_dir=None):
     root = Path(__file__).resolve().parents[1]
-    with tempfile.TemporaryDirectory(dir=root / "build") as temp:
+    build = Path(build_dir).resolve() if build_dir else root / "build"
+    with tempfile.TemporaryDirectory(dir=build) as temp:
         directory = Path(temp)
         certificate(directory)
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
@@ -33,7 +34,7 @@ async def run(server_path=None):
         with log.open("w") as output:
             process = subprocess.Popen(
                 [
-                    str(server_path or root / "build/wt_statistics_server"),
+                    str(server_path or build / "wt_statistics_server"),
                     str(port),
                     str(directory / "cert.pem"),
                     str(directory / "key.pem"),
@@ -134,7 +135,7 @@ async def run(server_path=None):
                 with missing_log.open("w") as missing_output:
                     missing = subprocess.Popen(
                         [
-                            str(server_path or root / "build/wt_statistics_server"),
+                            str(server_path or build / "wt_statistics_server"),
                             str(port),
                             str(directory / "cert.pem"),
                             str(directory / "key.pem"),
@@ -169,6 +170,7 @@ async def run(server_path=None):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
+    parser.add_argument("--build-dir", help="CMake build directory (default: build)")
     parser.add_argument("--server")
     args = parser.parse_args()
-    asyncio.run(run(args.server))
+    asyncio.run(run(args.server, args.build_dir))

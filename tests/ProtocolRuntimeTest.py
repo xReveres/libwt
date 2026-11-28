@@ -1,5 +1,6 @@
 """Exercise HTTP/3 stream and capsule boundaries against a real QUIC server."""
 
+import argparse
 import asyncio
 from pathlib import Path
 import signal
@@ -56,9 +57,10 @@ async def error_case(port, config, send, expected):
         assert isinstance(event, ConnectionTerminated) and event.error_code == expected, event
 
 
-async def run():
+async def run(build_dir=None):
     root = Path(__file__).resolve().parents[1]
-    with tempfile.TemporaryDirectory(dir=root / "build") as temp:
+    build = Path(build_dir).resolve() if build_dir else root / "build"
+    with tempfile.TemporaryDirectory(dir=build) as temp:
         directory = Path(temp)
         certificate(directory)
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
@@ -72,7 +74,7 @@ async def run():
         with log.open("w") as output:
             process = subprocess.Popen(
                 [
-                    str(root / "build/wt_echo"),
+                    str(build / "wt_echo"),
                     str(port),
                     str(directory / "cert.pem"),
                     str(directory / "key.pem"),
@@ -171,4 +173,7 @@ async def run():
 
 
 if __name__ == "__main__":
-    asyncio.run(run())
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--build-dir", help="CMake build directory (default: build)")
+    args = parser.parse_args()
+    asyncio.run(run(args.build_dir))

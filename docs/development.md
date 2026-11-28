@@ -87,11 +87,12 @@ passing the ordinary Python suite does not establish browser compatibility.
 `LIBWT_SANITIZE=address` (ASan and UBSan) and `LIBWT_SANITIZE=thread` (TSan) build libwt
 and MsQuic with the sanitizer. The `asan` and `tsan` presets use `build/asan` and
 `build/tsan` and set the sanitizer runtime options for `ctest`. CI runs both, plus
-`StreamTest.py` under ASan:
+the native Python suites (`StreamTest.py`, `InteropTest.py`, `SessionStatisticsTest.py`,
+`ProtocolRuntimeTest.py`) under ASan:
 
 ```sh
 cmake --preset asan && cmake --build --preset asan -j"$(nproc)" && ctest --preset asan
-python3 tests/StreamTest.py --build-dir build/asan
+for t in Stream Interop SessionStatistics ProtocolRuntime; do python3 tests/${t}Test.py --build-dir build/asan; done
 cmake --preset tsan && cmake --build --preset tsan -j"$(nproc)" && ctest --preset tsan
 ```
 

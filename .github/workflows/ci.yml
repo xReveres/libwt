@@ -134,8 +134,8 @@ jobs:
         run: cmake --build --preset asan -j4
       - name: CTest protocol and lifecycle
         run: ctest --preset asan
-      - name: WebTransport stream lifecycle
-        run: python3 tests/StreamTest.py --build-dir build/asan
+      - name: Python suites
+        run: for t in Stream Interop SessionStatistics ProtocolRuntime; do python3 tests/${t}Test.py --build-dir build/asan; done
         env:
           ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
           UBSAN_OPTIONS: print_stacktrace=1

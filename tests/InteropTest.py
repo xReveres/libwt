@@ -262,7 +262,8 @@ async def chromium_test(port, cert, executable):
 
 async def run(args):
     root = Path(__file__).resolve().parents[1]
-    with tempfile.TemporaryDirectory(dir=root / "build") as temp:
+    build = Path(args.build_dir).resolve() if args.build_dir else root / "build"
+    with tempfile.TemporaryDirectory(dir=build) as temp:
         directory = Path(temp)
         first = certificate(directory)
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
@@ -271,7 +272,7 @@ async def run(args):
         log = directory / "server.log"
         with log.open("w") as output:
             process = subprocess.Popen(
-                (shlex.split(args.server) if args.server else [str(root / "build/wt_echo")])
+                (shlex.split(args.server) if args.server else [str(build / "wt_echo")])
                 + [str(port), str(directory / "cert.pem"), str(directory / "key.pem")],
                 stdout=output,
                 stderr=output,
@@ -414,6 +415,7 @@ async def run(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
+    parser.add_argument("--build-dir", help="CMake build directory (default: build)")
     parser.add_argument("--chromium")
     parser.add_argument("--server")
     asyncio.run(run(parser.parse_args()))
