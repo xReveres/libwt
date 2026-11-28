@@ -53,6 +53,7 @@ struct Entry
 {
     std::shared_ptr<SessionHandle> handle;
 };
+void CleanupHook(void *data);
 struct Native
 {
     std::mutex mutex;
@@ -74,12 +75,27 @@ struct Native
     static constexpr size_t LogLimit = 256;
     std::unique_ptr<libwt::Server> server; // Exactly one of server and client is set.
     std::unique_ptr<libwt::Client> client;
+    // Wakes JavaScript to poll. Set only while the endpoint runs; Stop() waits for all native
+    // callbacks before clearing it.
+    napi_threadsafe_function tsfn = nullptr;
+    napi_env hook_env = nullptr; // Set while the environment cleanup hook is registered.
+    std::atomic<bool> wake_pending{false};
+    void Release()
+    {
+        if (!tsfn)
+            return;
+        if (hook_env)
+            napi_remove_env_cleanup_hook(hook_env, CleanupHook, this);
+        napi_release_threadsafe_function(tsfn, napi_tsfn_release);
+        tsfn = nullptr;
+    }
     void Stop()
     {
         if (server)
             server->Stop();
         if (client)
             client->Close();
+        Release();
     }
     libwt::ServerStatistics Statistics() const
     {
@@ -87,6 +103,36 @@ struct Native
     }
     ~Native() { Stop(); }
 };
+
+void CleanupHook(void *data)
+{
+    auto *state = static_cast<Native *>(data);
+    state->hook_env = nullptr;
+    state->Stop();
+}
+// One wake-up per batch: Poll clears the flag before taking the queue.
+void Wake(Native *state)
+{
+    if (state->tsfn && !state->wake_pending.exchange(true))
+        napi_call_threadsafe_function(state->tsfn, nullptr, napi_tsfn_nonblocking);
+}
+// Wakes JavaScript on scope exit; declared before the lock, so it runs after the unlock.
+struct WakeOnExit
+{
+    Native *state;
+    bool armed = false;
+    ~WakeOnExit()
+    {
+        if (armed)
+            Wake(state);
+    }
+};
+void CallPoll(napi_env env, napi_value poll, void *, void *)
+{
+    napi_value undefined;
+    if (env && poll && napi_get_undefined(env, &undefined) == napi_ok)
+        napi_call_function(env, undefined, poll, 0, nullptr, nullptr);
+}
 
 void Check(napi_env env, napi_status status)
 {
@@ -156,6 +202,12 @@ napi_value RequestValue(napi_env env, const libwt::Request &request)
     Check(env, napi_create_uint32(env, request.peer_port, &port));
     Set(env, value, "peerPort", port);
     return value;
+}
+bool Boolean(napi_env env, napi_value value)
+{
+    bool result;
+    Check(env, napi_get_value_bool(env, value, &result));
+    return result;
 }
 napi_value Object(napi_env env)
 {
@@ -415,6 +467,7 @@ void InstallData(Native *state, const std::shared_ptr<StreamHandle> &handle)
         [state, id = handle->bridge_id](libwt::Stream &stream, const uint8_t *data, size_t size)
         {
             bool pause = false;
+            WakeOnExit wake{state};
             {
                 std::lock_guard<std::mutex> lock(state->mutex);
                 auto found = state->streams.find(id);
@@ -426,6 +479,7 @@ void InstallData(Native *state, const std::shared_ptr<StreamHandle> &handle)
                 event.data.assign(data, data + size);
                 event.stream = handle;
                 state->events.push_back(std::move(event));
+                wake.armed = true;
                 handle->buffered += size;
                 if (handle->buffered > Native::StreamHigh && !handle->paused)
                     pause = handle->paused = true;
@@ -448,12 +502,15 @@ std::shared_ptr<StreamHandle> RegisterStream(Native *state, const libwt::StreamP
         if (incoming)
             state->events.emplace_back("stream", handle->bridge_id, nullptr).stream = handle;
     }
+    if (incoming)
+        Wake(state);
     // Handlers are installed immediately so nothing is missed; native does not replay.
     stream->SetEventHandler(
         [state, id = handle->bridge_id](libwt::Stream &, const libwt::StreamEvent &event)
         {
             static const char *names[] = {"drain", "finish", "reset", "stop-sending",
                                           "stream-close"};
+            WakeOnExit wake{state};
             std::lock_guard<std::mutex> lock(state->mutex);
             auto found = state->streams.find(id);
             if (found == state->streams.end())
@@ -471,6 +528,7 @@ std::shared_ptr<StreamHandle> RegisterStream(Native *state, const libwt::StreamP
             queued.stream = handle;
             queued.code = event.error_code;
             state->events.push_back(std::move(queued));
+            wake.armed = true;
             if (event.type == libwt::StreamEventType::Closed)
                 state->streams.erase(found);
         });
@@ -555,6 +613,7 @@ void Bridge(Native *state, libwt::EndpointConfig &config)
             session->Close();
             return;
         }
+        Wake(state);
         // Installed here, inside on_session, so no incoming stream is missed.
         session->SetStreamHandler(
             [state](libwt::Session &owner, const libwt::StreamPtr &stream)
@@ -575,6 +634,7 @@ void Bridge(Native *state, libwt::EndpointConfig &config)
         session->SetDatagramHandler(
             [state, id = session->Id()](libwt::Session &, const uint8_t *data, size_t size)
             {
+                WakeOnExit wake{state};
                 std::lock_guard<std::mutex> lock(state->mutex);
                 auto found = state->sessions.find(id);
                 if (found == state->sessions.end())
@@ -590,10 +650,12 @@ void Bridge(Native *state, libwt::EndpointConfig &config)
                     event.data.assign(data, data + size);
                 state->events.push_back(std::move(event));
                 ++state->queued_datagrams;
+                wake.armed = true;
             });
     };
     config.on_close = [state](const libwt::SessionPtr &session, const libwt::SessionCloseInfo &info)
     {
+        WakeOnExit wake{state};
         std::lock_guard<std::mutex> lock(state->mutex);
         auto found = state->sessions.find(session->Id());
         if (found == state->sessions.end())
@@ -601,9 +663,11 @@ void Bridge(Native *state, libwt::EndpointConfig &config)
         found->second.handle->closed = true;
         state->events.emplace_back("close", session->Id(), found->second.handle).close = info;
         state->sessions.erase(found);
+        wake.armed = true;
     };
     config.on_log = [state](const libwt::LogRecord &record)
     {
+        WakeOnExit wake{state};
         std::lock_guard<std::mutex> lock(state->mutex);
         if (state->queued_logs >= Native::LogLimit)
         {
@@ -614,6 +678,7 @@ void Bridge(Native *state, libwt::EndpointConfig &config)
         event.record = record;
         state->events.push_back(std::move(event));
         ++state->queued_logs;
+        wake.armed = true;
     };
 }
 napi_value Create(napi_env env, napi_callback_info info)
@@ -751,26 +816,68 @@ napi_value CreateClient(napi_env env, napi_callback_info info)
             Native *state = native.get();
             config.on_failure = [state](const std::string &reason)
             {
+                WakeOnExit wake{state};
                 std::lock_guard<std::mutex> lock(state->mutex);
                 Event event{"failure", 0, {}};
                 event.record = libwt::LogRecord{libwt::LogLevel::Error, reason, std::nullopt};
                 state->events.push_back(std::move(event));
                 ++state->lifecycle_used; // Released by Poll like other lifecycle events.
+                wake.armed = true;
             };
             Bridge(state, config);
             native->client = std::make_unique<libwt::Client>(std::move(config));
             return WrapNative(env, std::move(native));
         });
 }
+// The threadsafe function calls the JavaScript poll function and, while referenced, keeps
+// the event loop alive. It lives until Stop() and is reused by a repeated start or connect;
+// returns whether it was created.
+bool Attach(napi_env env, Native *state, napi_value poll, bool ref)
+{
+    const bool created = !state->tsfn;
+    if (created)
+    {
+        Check(env, napi_create_threadsafe_function(env, poll, nullptr, String(env, "libwt"), 1, 1,
+                                                   nullptr, nullptr, nullptr, CallPoll,
+                                                   &state->tsfn));
+        state->hook_env = env;
+        Check(env, napi_add_env_cleanup_hook(env, CleanupHook, state));
+    }
+    Check(env, ref ? napi_ref_threadsafe_function(env, state->tsfn)
+                   : napi_unref_threadsafe_function(env, state->tsfn));
+    return created;
+}
+napi_value Ref(napi_env env, napi_callback_info info)
+{
+    return Guard(env,
+                 [&]
+                 {
+                     auto args = Args(env, info, 2);
+                     auto *state = Unwrap(env, args[0]);
+                     if (state->tsfn)
+                         Check(env, Boolean(env, args[1])
+                                        ? napi_ref_threadsafe_function(env, state->tsfn)
+                                        : napi_unref_threadsafe_function(env, state->tsfn));
+                     return Undefined(env);
+                 });
+}
 napi_value Connect(napi_env env, napi_callback_info info)
 {
     return Guard(env,
                  [&]
                  {
-                     auto *state = Unwrap(env, Args(env, info, 1)[0]);
+                     auto args = Args(env, info, 2);
+                     auto *state = Unwrap(env, args[0]);
                      std::string error;
-                     if (!state->client || !state->client->Connect(error))
-                         throw std::runtime_error(state->client ? error : "Not a client");
+                     if (!state->client)
+                         throw std::runtime_error("Not a client");
+                     const bool created = Attach(env, state, args[1], true);
+                     if (!state->client->Connect(error))
+                     {
+                         if (created)
+                             state->Release();
+                         throw std::runtime_error(error);
+                     }
                      return Undefined(env);
                  });
 }
@@ -779,13 +886,18 @@ napi_value Start(napi_env env, napi_callback_info info)
     return Guard(env,
                  [&]
                  {
-                     auto args = Args(env, info, 1);
+                     auto args = Args(env, info, 3);
                      auto *state = Unwrap(env, args[0]);
                      std::string error;
                      if (!state->server)
                          throw std::runtime_error("Not a server");
+                     const bool created = Attach(env, state, args[1], Boolean(env, args[2]));
                      if (!state->server->Start(error))
+                     {
+                         if (created)
+                             state->Release();
                          throw std::runtime_error(error);
+                     }
                      return Undefined(env);
                  });
 }
@@ -827,6 +939,7 @@ napi_value Poll(napi_env env, napi_callback_info info)
             std::vector<std::shared_ptr<StreamHandle>> resume;
             {
                 std::lock_guard<std::mutex> lock(state->mutex);
+                state->wake_pending = false; // Before the swap: later events wake again.
                 events.swap(state->events);
                 for (const auto &event : events)
                 {
@@ -1121,6 +1234,7 @@ napi_value Init(napi_env env, napi_value exports)
         {"start", nullptr, Start, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"stop", nullptr, Stop, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"reload", nullptr, Reload, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"ref", nullptr, Ref, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"poll", nullptr, Poll, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"send", nullptr, Send, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"maxDatagramSize", nullptr, MaxDatagramSize, nullptr, nullptr, nullptr, napi_default,

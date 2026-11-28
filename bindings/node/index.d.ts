@@ -215,6 +215,8 @@ export class Server extends EventEmitter {
   start(): void;
   poll(): void;
   stop(): void;
+  ref(): this;
+  unref(): this;
   reloadCertificate(cert: string, key: string): void;
   statistics(): ServerStatistics;
   on(event: 'session', listener: (session: Session) => void): this;

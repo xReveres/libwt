@@ -80,13 +80,14 @@ resolution. No other libwt runtime environment variables are read by the binding
 
 `Server` extends `EventEmitter`.
 
-| Method                               | Behavior                                                                                                                 |
-| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------ |
-| `start(): void`                      | Starts the native server and a 5 ms polling timer. Repeated calls while running are harmless. Throws on startup failure. |
-| `stop(): void`                       | Clears the timer, waits for native shutdown, then polls remaining events. May be called repeatedly.                      |
-| `poll(): void`                       | Drains pending events synchronously. Also useful after failed startup, when there is no timer.                           |
-| `reloadCertificate(cert, key): void` | Transactional rotation; throws on failure. Existing sessions remain open.                                                |
-| `statistics(): ServerStatistics`     | Native totals plus `bridge_dropped_datagrams` and `bridge_dropped_logs`.                                                 |
+| Method                               | Behavior                                                                                                                              |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------- |
+| `start(): void`                      | Starts the native server; events wake the event loop, no timer. Repeated calls while running are harmless. Throws on startup failure. |
+| `stop(): void`                       | Waits for native shutdown, then polls remaining events. May be called repeatedly.                                                     |
+| `ref(): this` / `unref(): this`      | Whether a started server keeps the process alive (default: yes).                                                                      |
+| `poll(): void`                       | Drains pending events synchronously. Also useful after failed startup, when nothing was started.                                      |
+| `reloadCertificate(cert, key): void` | Transactional rotation; throws on failure. Existing sessions remain open.                                                             |
+| `statistics(): ServerStatistics`     | Native totals plus `bridge_dropped_datagrams` and `bridge_dropped_logs`.                                                              |
 
 | Event       | Argument                         | When emitted                                                  |
 | ----------- | -------------------------------- | ------------------------------------------------------------- |
@@ -96,7 +97,7 @@ resolution. No other libwt runtime environment variables are read by the binding
 
 The server's `'close'` event is a **session close notification**, not a separate
 server-stopped event. Datagram events belong to sessions. Internal `handle` and
-`timer` properties are implementation details; application code should use the methods above.
+properties are implementation details; application code should use the methods above.
 
 ## Client
 
@@ -118,7 +119,7 @@ is already in progress or open.
 
 | Method                           | Behavior                                                                                                                                       |
 | -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `connect(): void`                | Starts connecting and a 5 ms polling timer. Throws as described above.                                                                         |
+| `connect(): void`                | Starts connecting; events wake the event loop. Throws as described above.                                                                      |
 | `poll(): void`                   | Drains pending events synchronously.                                                                                                           |
 | `close(): void`                  | Closes the connection and delivers pending events. A published session emits its `'close'`; closing before a session exists emits `'failure'`. |
 | `statistics(): ServerStatistics` | Same counters as `Server.statistics()`, including `bridge_dropped_datagrams` and `bridge_dropped_logs`.                                        |
@@ -130,7 +131,7 @@ is already in progress or open.
 | `'failure'` | `reason: string`                 | The connection ended without a session: handshake, certificate, SETTINGS, a non-200 response such as 403, or `close()` before a session |
 | `'log'`     | `{ level, message, sessionId? }` | Native warning or error                                                                                                                 |
 
-The timer started by `connect()` stops by itself after `'failure'` or the session's
+The event-loop reference taken by `connect()` is dropped by itself after `'failure'` or the session's
 `'close'`, so a client process can exit once the connection has ended. `stream.local`
 is true for streams this client opened.
 
@@ -265,10 +266,13 @@ console.log(json);
 
 ## Event delivery and queue limits
 
-Native callbacks copy events into a mutex-protected queue. JavaScript polls that
-queue every 5 ms after successful startup (`Server.start()` or `Client.connect()`);
-listeners run on the JavaScript thread. A server's timer keeps the process alive until
-`stop()` is called; a client's timer stops after `'failure'` or the session's `'close'`.
+Native callbacks copy events into a mutex-protected queue and wake the JavaScript thread
+through one threadsafe function per endpoint (one wake-up per batch, no polling timer);
+listeners run on the JavaScript thread. A started server keeps the process alive until
+`stop()` is called or `server.unref()` is used (`server.ref()` undoes it, as in
+`net.Server`); a client holds the process from `connect()` until `'failure'` or the
+session's `'close'`. One dispatch delivers at most 1024 events and continues via
+`setImmediate`, so a flood cannot starve timers and I/O.
 Event-loop blocking delays delivery and can exhaust bridge capacity.
 
 - Queued datagrams across all sessions are bounded by `maxPendingDatagrams`.
@@ -295,7 +299,7 @@ Event-loop blocking delays delivery and can exhaust bridge capacity.
   where unprocessed events can remain pending if a listener throws.
 
 Listeners should handle their own errors. An exception propagates from `poll()`;
-when thrown during automatic timer dispatch it can become an uncaught exception.
+when thrown during automatic dispatch it can become an uncaught exception.
 The current event is consumed, while later events remain queued for a subsequent
 poll. Reentrant polling is deferred until the active dispatch completes.
 

@@ -113,7 +113,6 @@ class Endpoint extends EventEmitter {
   constructor(handle) {
     super();
     this.handle = handle;
-    this.timer = null;
   }
   #openStream = (sessionHandle, bidirectional) => {
     const opened = native.openStream(sessionHandle, bidirectional, this.handle);
@@ -122,7 +121,8 @@ class Endpoint extends EventEmitter {
     this.#streams.set(opened.id, stream);
     return stream;
   };
-  poll() {
+  // Dispatches up to `limit` events; the rest follows via setImmediate so I/O is not starved.
+  poll(limit = 1024) {
     if (this.#dispatching) {
       this.#pollAgain = true;
       return;
@@ -132,7 +132,7 @@ class Endpoint extends EventEmitter {
       do {
         this.#pollAgain = false;
         for (const event of native.poll(this.handle)) this.#events.push(event);
-        while (this.#eventIndex < this.#events.length) {
+        while (this.#eventIndex < this.#events.length && limit-- > 0) {
           const event = this.#events[this.#eventIndex++];
           if (event.type === 'session') {
             const session = new Session(
@@ -182,6 +182,10 @@ class Endpoint extends EventEmitter {
             }
           }
         }
+        if (this.#eventIndex < this.#events.length) {
+          setImmediate(() => this.poll());
+          break;
+        }
         this.#events = [];
         this.#eventIndex = 0;
       } while (this.#pollAgain);
@@ -193,55 +197,58 @@ class Endpoint extends EventEmitter {
       this.#dispatching = false;
     }
   }
-  // Called after a session's 'close' or a 'failure'; the client stops polling then.
+  // Called after a session's 'close' or a 'failure'; the client stops holding the event loop.
   ended() {}
-  stopTimer() {
-    if (this.timer !== null) clearInterval(this.timer);
-    this.timer = null;
-  }
-  startTimer() {
-    if (this.timer === null) this.timer = setInterval(() => this.poll(), 5);
-  }
   statistics() {
     return native.statistics(this.handle);
   }
 }
 
 class Server extends Endpoint {
+  #started = false;
+  #ref = true;
   constructor(config) {
     super(native.create(config));
   }
   start() {
-    if (this.timer !== null) return;
-    native.start(this.handle);
-    this.startTimer();
+    if (this.#started) return;
+    native.start(this.handle, () => this.poll(), this.#ref);
+    this.#started = true;
   }
   stop() {
-    this.stopTimer();
+    this.#started = false;
     native.stop(this.handle);
-    this.poll();
+    this.poll(Infinity);
+  }
+  // Like net.Server: a started server keeps the process alive unless unref()ed.
+  ref() {
+    native.ref(this.handle, (this.#ref = true));
+    return this;
+  }
+  unref() {
+    native.ref(this.handle, (this.#ref = false));
+    return this;
   }
   reloadCertificate(cert, key) {
     native.reload(this.handle, cert, key);
   }
 }
 
-// One WebTransport session over one QUIC connection; polls only while connecting or open.
+// One WebTransport session over one QUIC connection; holds the event loop only while
+// connecting or open.
 class Client extends Endpoint {
   constructor(config) {
     super(native.createClient(config));
   }
   connect() {
-    native.connect(this.handle);
-    this.startTimer();
+    native.connect(this.handle, () => this.poll());
   }
   ended() {
-    this.stopTimer();
+    native.ref(this.handle, false);
   }
   close() {
-    this.stopTimer();
     native.stop(this.handle);
-    this.poll();
+    this.poll(Infinity);
   }
 }
 module.exports = { Server, Client, Session, Stream };

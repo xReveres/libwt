@@ -2,7 +2,7 @@
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const dgram = require('node:dgram');
-const { execFileSync } = require('node:child_process');
+const { execFileSync, spawn } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -367,4 +367,39 @@ test('statistics are bigint counters', async (t) => {
   assert.equal(typeof stats.sessions_accepted, 'bigint');
   assert.equal(stats.sessions_accepted, 1n);
   for (const value of Object.values(stats)) assert.equal(typeof value, 'bigint');
+});
+
+test('a process with a client exits on its own once the session closes', async (t) => {
+  const { server, port } = await startServer(t);
+  server.on('session', (session) => session.close());
+  const script = `
+    const { Client } = require(${JSON.stringify(path.join(__dirname, 'index.js'))});
+    const client = new Client({
+      url: 'https://127.0.0.1:${port}/echo',
+      serverCertificateHashes: [{ algorithm: 'sha-256', value: '${certHash.toString('hex')}' }],
+    });
+    client.connect();
+  `;
+  const child = spawn(process.execPath, ['-e', script], { stdio: 'inherit', timeout: 10000 });
+  const [code, signal] = await once(child, 'exit', 11000);
+  assert.deepEqual([code, signal], [0, null]);
+});
+
+test('a datagram flood does not starve setImmediate', async (t) => {
+  const { server, port } = await startServer(t, { maxPendingDatagrams: 65536 });
+  const client = makeClient(t, port, { maxPendingDatagrams: 65536 });
+  const ssP = once(server, 'session');
+  const csP = once(client, 'session');
+  client.connect();
+  const [cs, ss] = await Promise.all([csP, ssP]);
+  let received = 0;
+  let atImmediate = -1;
+  ss.on('datagram', () => {
+    if (++received === 1) setImmediate(() => (atImmediate = received));
+  });
+  const payload = Buffer.alloc(16);
+  for (let i = 0; i < 20000; ++i) cs.send(payload);
+  for (let last = -1; last !== received; await sleep(200)) last = received;
+  assert.ok(received > 2048, `only ${received} datagrams arrived`);
+  assert.ok(atImmediate > 0 && atImmediate <= 1024, `setImmediate ran after ${atImmediate}`);
 });

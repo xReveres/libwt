@@ -15,7 +15,7 @@ flowchart LR
     Streams <--> CPP
     Streams <--> Bridge
     Session <--> Bridge[Node native event queue]
-    Bridge -->|poll every 5 ms| JS[JavaScript EventEmitter]
+    Bridge -->|wake-up per batch| JS[JavaScript EventEmitter]
     ServerRole[libwt Server] -->|listener, admission, TLS| MsQuic
     ClientRole[libwt Client] -->|connect, CONNECT, certificate check| MsQuic
 ```

@@ -18,7 +18,7 @@ test('configuration and lifecycle', () => {
   assert.equal(server.statistics().bridge_dropped_datagrams, 0n);
   assert.equal(server.statistics().bridge_dropped_logs, 0n);
   assert.throws(() => server.start(), /Certificate, private key/);
-  server.poll(); // Failed start did not install a timer.
+  server.poll(); // Failed start left nothing running.
   assert.deepEqual(
     logs.map(({ level }) => level),
     ['error'],
@@ -162,45 +162,41 @@ function withCertificate(run) {
   }
 }
 
-test('timer ownership and failed startup', () => {
-  const set = global.setInterval;
-  const clear = global.clearInterval;
-  const active = new Set();
-  let next = 0;
-  global.setInterval = () => {
-    const timer = ++next;
-    active.add(timer);
-    return timer;
-  };
-  global.clearInterval = (timer) => {
-    assert.ok(active.delete(timer));
-  };
-  try {
-    const failed = new Server({});
-    assert.throws(() => failed.start(), /Certificate, private key/);
-    assert.equal(active.size, 0);
-    failed.stop();
-    withCertificate((config) => {
-      const server = new Server(config);
-      server.start();
-      server.start();
-      assert.equal(active.size, 1);
-      server.poll();
-      server.stop();
-      server.stop();
-      assert.equal(active.size, 0);
-      server.start();
-      assert.equal(active.size, 1);
-      server.stop();
-      assert.equal(active.size, 0);
-    });
-  } finally {
-    global.setInterval = set;
-    global.clearInterval = clear;
-  }
+test('a started server owns no timer and failed startup leaves nothing running', () => {
+  const failed = new Server({});
+  assert.throws(() => failed.start(), /Certificate, private key/);
+  failed.stop();
+  withCertificate((config) => {
+    const server = new Server(config);
+    server.start();
+    server.start();
+    const timeouts = () =>
+      process.getActiveResourcesInfo().filter((name) => name === 'Timeout').length;
+    assert.equal(timeouts(), 0);
+    server.poll();
+    server.stop();
+    server.stop();
+    server.start();
+    assert.equal(timeouts(), 0);
+    server.stop();
+  });
 });
 
-test('native start, repeated start, stop, and restart with real timer', () => {
+test('unref lets the process exit while a server is started; ref and unref chain', () => {
+  withCertificate((config) => {
+    const script = `
+      const { Server } = require(${JSON.stringify(path.join(__dirname, 'index.js'))});
+      const server = new Server(${JSON.stringify({ ...config, port: 0 })});
+      assert = require('node:assert');
+      assert.equal(server.unref(), server);
+      server.start();
+      assert.equal(server.ref().unref(), server);
+    `;
+    execFileSync(process.execPath, ['-e', script], { timeout: 10000 });
+  });
+});
+
+test('native start, repeated start, stop, and restart', () => {
   withCertificate((config) => {
     const server = new Server(config);
     server.start();
