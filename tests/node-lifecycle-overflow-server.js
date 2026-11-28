@@ -15,7 +15,7 @@ let logs = 0;
 server.on('log', () => ++logs);
 server.on('session', (session) => {
   ++sessions;
-  session.on('close', () => ++closes);
+  session.closed.then(() => ++closes);
 });
 for (let index = 0; index < 300; ++index) {
   try {
@@ -24,14 +24,12 @@ for (let index = 0; index < 300; ++index) {
     // The server has not started; these records fill only the log queue.
   }
 }
-server.start();
-clearInterval(server.timer);
-server.timer = null;
 const keepAlive = setInterval(() => {}, 1000);
-console.log('READY');
-process.on('SIGTERM', () => {
+server.start().then(() => console.log('READY'));
+process.on('SIGTERM', async () => {
   clearInterval(keepAlive);
-  server.stop();
+  await server.stop();
+  await new Promise((resolve) => setImmediate(resolve));
   const stats = server.statistics();
   console.log(
     `SESSIONS ${sessions} CLOSED ${closes} TRANSPORT ${stats.sessions_accepted}/${stats.sessions_closed} LOGS ${logs} DROPPED ${stats.bridge_dropped_logs}`,

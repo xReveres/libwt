@@ -1,6 +1,5 @@
 import { EventEmitter } from 'node:events';
 
-export type SendResult = 'accepted' | 'too-large' | 'queue-full' | 'closed' | 'error';
 export interface Request {
   readonly authority: string;
   readonly path: string;
@@ -134,7 +133,6 @@ export interface StreamStatistics {
   queued_bytes: bigint;
   callback_errors: bigint;
 }
-export type SendResult = SendResult;
 export type Statistics = EndpointStatistics;
 export interface TransportStatistics {
   available: boolean;
@@ -152,23 +150,6 @@ export interface TransportStatistics {
   receive_dropped_packets: bigint;
   receive_decryption_failures: bigint;
 }
-export class Stream extends EventEmitter {
-  private constructor();
-  /** QUIC stream id; null until MsQuic starts a locally opened stream. */
-  readonly id: bigint | null;
-  readonly sessionId: bigint;
-  readonly bidirectional: boolean;
-  /** True when opened by this side (server or client). */
-  readonly local: boolean;
-  send(data: Buffer, options?: { fin?: boolean }): SendResult;
-  finish(): SendResult;
-  reset(code?: number): void;
-  stopSending(code?: number): void;
-  getStatistics(): StreamStatistics;
-  on(event: 'data', listener: (data: Buffer) => void): this;
-  on(event: 'drain' | 'finish' | 'close', listener: () => void): this;
-  on(event: 'reset' | 'stopSending', listener: (code: number | undefined) => void): this;
-}
 export interface SessionCloseInfo {
   cause:
     | 'local'
@@ -185,69 +166,109 @@ export interface SessionCloseInfo {
   /** HTTP/3 error code or QUIC status for transport and protocol causes. */
   transportError?: bigint;
 }
-export class Session extends EventEmitter {
+/** As the browser's WebTransportError: a DOMException with the stream error code, if any. */
+export class WebTransportError extends DOMException {
+  constructor(
+    message?: string,
+    options?: { source?: 'stream' | 'session'; streamErrorCode?: number | null },
+  );
+  readonly source: 'stream' | 'session';
+  /** Application code of a reset or STOP_SENDING (uint32); null when there is none. */
+  readonly streamErrorCode: number | null;
+}
+/** Incoming bytes of one stream; reading slower than they arrive pauses native receive. */
+export class WebTransportReceiveStream extends ReadableStream<Buffer> {
+  private constructor();
+  /** QUIC stream id; null until MsQuic starts a locally opened stream. Not in browsers. */
+  readonly id: bigint | null;
+  getStats(): Promise<StreamStatistics>;
+  /** cancel(reason) sends STOP_SENDING with `reason.streamErrorCode` (default 0). */
+}
+/** Outgoing bytes of one stream; a write waits while the native send queue is full. */
+export class WebTransportSendStream extends WritableStream<Uint8Array> {
+  private constructor();
+  readonly id: bigint | null;
+  getStats(): Promise<StreamStatistics>;
+  /** close() sends FIN; abort(reason) resets with `reason.streamErrorCode` (default 0). */
+}
+export interface WebTransportBidirectionalStream {
+  readonly readable: WebTransportReceiveStream;
+  readonly writable: WebTransportSendStream;
+}
+export interface SessionDatagrams {
+  /**
+   * Largest payload that is sent now. It can change during the session and is 0 once closed or
+   * when datagrams are unavailable.
+   */
+  readonly maxDatagramSize: number;
+  /** Datagrams queue up to 1024; more are dropped and counted in `bridge_dropped_datagrams`. */
+  readonly readable: ReadableStream<Buffer>;
+  /** Like browsers, a datagram that is too large or finds the send queue full is dropped. */
+  readonly writable: WritableStream<Uint8Array>;
+}
+export class Session {
   private constructor();
   readonly id: bigint;
   readonly request: Request;
   /** WebTransport draft negotiated on this session: the newest one the peer advertised. */
   readonly protocolVersion: 'draft02' | 'draft07' | 'draft14';
-  readonly closed: boolean;
+  /** Already resolved: libwt publishes a session once it is established. */
+  readonly ready: Promise<void>;
+  /** Resolves when the session ends. Unlike browsers it never rejects; see `cause`. */
+  readonly closed: Promise<SessionCloseInfo>;
+  /** Resolves once the peer asked to end the session (DRAIN or GOAWAY). */
+  readonly draining: Promise<void>;
+  readonly datagrams: SessionDatagrams;
+  readonly incomingBidirectionalStreams: ReadableStream<WebTransportBidirectionalStream>;
+  readonly incomingUnidirectionalStreams: ReadableStream<WebTransportReceiveStream>;
+  /** Rejects with WebTransportError when the session is closed. */
+  createBidirectionalStream(): Promise<WebTransportBidirectionalStream>;
+  createUnidirectionalStream(): Promise<WebTransportSendStream>;
   /**
-   * Datagram limits. `maxDatagramSize` is the largest payload `send()` accepts right now. It can
-   * change during the session and is 0 once closed or when datagrams are unavailable.
-   */
-  readonly datagrams: { readonly maxDatagramSize: number };
-  send(data: Buffer): SendResult;
-  /**
-   * Sends CLOSE_WEBTRANSPORT_SESSION; 'close' follows when the peer finishes the CONNECT stream
+   * Sends CLOSE_WEBTRANSPORT_SESSION; `closed` resolves when the peer finishes the CONNECT stream
    * or `closeTimeoutMs` passes. Throws RangeError for a `closeCode` outside uint32 and TypeError
    * for a non-string `reason`; `reason` is cut to 1024 bytes at a UTF-8 boundary.
    */
   close(options?: { closeCode?: number; reason?: string }): void;
   /** Sends DRAIN_WEBTRANSPORT_SESSION: asks the peer to end the session. */
   drain(): void;
-  /** True once the peer asked to end the session ('draining' was emitted). */
-  readonly draining: boolean;
-  openBidirectionalStream(): Stream | null;
-  openUnidirectionalStream(): Stream | null;
   statistics(): SessionStatistics;
   transportStatistics(): TransportStatistics;
-  on(event: 'datagram', listener: (data: Buffer) => void): this;
-  on(event: 'stream', listener: (stream: Stream) => void): this;
-  on(event: 'close', listener: (info: SessionCloseInfo) => void): this;
-  /** The peer sent DRAIN_WEBTRANSPORT_SESSION or HTTP/3 GOAWAY; emitted once. */
-  on(event: 'draining', listener: () => void): this;
+  [Symbol.asyncDispose](): Promise<void>;
 }
 export class Server extends EventEmitter {
   constructor(config: Config);
-  start(): void;
+  /** Rejects for invalid credentials or a bind failure. */
+  start(): Promise<void>;
   poll(): void;
-  stop(): void;
+  stop(): Promise<void>;
   /**
-   * Blocks like `stop()`: stops accepting connections, sends GOAWAY and DRAIN, waits up to
-   * `timeout` ms for sessions to end, closes the rest with `closeCode` and `reason`, then stops.
-   * JavaScript does not run meanwhile, so an in-process client cannot react to the drain.
+   * Stops accepting connections, sends GOAWAY and DRAIN, waits up to `timeout` ms for sessions to
+   * end, closes the rest with `closeCode` and `reason`, then stops. The wait does not block
+   * JavaScript, so in-process clients can react to the drain.
    */
-  shutdown(options?: { timeout?: number; closeCode?: number; reason?: string }): void;
+  shutdown(options?: { timeout?: number; closeCode?: number; reason?: string }): Promise<void>;
   ref(): this;
   unref(): this;
   reloadCertificate(cert: string, key: string): void;
   statistics(): EndpointStatistics;
   on(event: 'session', listener: (session: Session) => void): this;
-  on(event: 'close', listener: (session: Session) => void): this;
   on(event: 'log', listener: (record: LogRecord) => void): this;
+  [Symbol.asyncDispose](): Promise<void>;
 }
 export class Client extends EventEmitter {
   constructor(config: ClientConfig);
-  /** Starts connecting; throws for invalid configuration or a connection in progress or open. */
-  connect(): void;
+  /**
+   * Resolves with the established session. Rejects with WebTransportError (source 'session') when
+   * the connection ends without one (handshake, certificate, SETTINGS, a non-200 response such as
+   * 403, or `close()`), and with a plain Error for invalid configuration or a connection in
+   * progress or open.
+   */
+  connect(): Promise<Session>;
   poll(): void;
-  /** Closes the connection; a session that was published emits 'close'. */
-  close(): void;
+  /** Closes the connection; the session's `closed` resolves. */
+  close(): Promise<void>;
   statistics(): EndpointStatistics;
-  on(event: 'session', listener: (session: Session) => void): this;
-  on(event: 'close', listener: (session: Session) => void): this;
-  /** The connection ended without a session (handshake, certificate, rejection, close). */
-  on(event: 'failure', listener: (reason: string) => void): this;
   on(event: 'log', listener: (record: LogRecord) => void): this;
+  [Symbol.asyncDispose](): Promise<void>;
 }

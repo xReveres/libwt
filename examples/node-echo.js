@@ -9,25 +9,34 @@ const server = new Server({ port: Number(port), certificateFile, privateKeyFile,
 server.on('session', (session) => {
   const sample = session.transportStatistics();
   console.log(`SAMPLE available=${sample.available} session=${session.id}`);
-  session.on('datagram', (data) => session.send(data));
-  // Streams are byte streams: echo bytes as they arrive and mirror FIN. A client
-  // unidirectional stream is echoed on a new server-opened unidirectional stream.
-  session.on('stream', (stream) => {
-    const out = stream.bidirectional ? stream : session.openUnidirectionalStream();
-    if (!out) return stream.stopSending(1);
-    console.log(`STREAM ${stream.id} ${stream.bidirectional ? 'bidi' : 'uni'}`);
-    stream.on('data', (data) => out.send(data));
-    stream.on('finish', () => out.finish());
-    stream.on('reset', (code) => out.reset(code));
-  });
-  session.on('close', () => console.log('CLOSED'));
+  session.datagrams.readable.pipeTo(session.datagrams.writable).catch(() => {});
+  // Streams are byte streams: echo bytes as they arrive and mirror FIN and resets (pipeTo
+  // aborts the output with the input's error). A client unidirectional stream is echoed on a
+  // new server-opened unidirectional stream.
+  (async () => {
+    for await (const { readable, writable } of session.incomingBidirectionalStreams) {
+      console.log(`STREAM ${readable.id} bidi`);
+      readable.pipeTo(writable).catch(() => {});
+    }
+  })().catch(() => {});
+  (async () => {
+    for await (const readable of session.incomingUnidirectionalStreams) {
+      console.log(`STREAM ${readable.id} uni`);
+      session
+        .createUnidirectionalStream()
+        .then((writable) => readable.pipeTo(writable))
+        .catch(() => {});
+    }
+  })().catch(() => {});
+  session.closed.then(() => console.log('CLOSED'));
 });
-try {
-  server.start();
-} catch (error) {
-  console.error(error);
-  process.exit(1);
-}
+server.start().then(
+  () => console.log('READY'),
+  (error) => {
+    console.error(error);
+    process.exit(1);
+  },
+);
 process.on('SIGHUP', () => {
   try {
     server.reloadCertificate(certificateFile, privateKeyFile);
@@ -36,8 +45,8 @@ process.on('SIGHUP', () => {
     console.log(`RELOAD_FAILED: ${error.message}`);
   }
 });
-const stop = () => {
-  server.stop();
+const stop = async () => {
+  await server.stop();
   const stats = server.statistics();
   console.log(
     `STATS received=${stats.datagrams_received} sent=${stats.datagrams_sent} active=${stats.active_sessions} streams=${stats.streams_accepted} stream_bytes=${stats.stream_bytes_received} active_streams=${stats.active_streams}`,
@@ -56,4 +65,3 @@ const stop = () => {
 };
 process.on('SIGTERM', stop);
 process.on('SIGINT', stop);
-console.log('READY');

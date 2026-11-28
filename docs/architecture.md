@@ -62,7 +62,7 @@ from the local package in `bindings/node/`.
 | `src/Common/QpackUtils.cpp`    | Bounded request/response header decoding and validation through ls-qpack         |
 | `src/Common/Statistics.hpp`    | Atomic counters and snapshot construction                                        |
 | `bindings/node/addon.cpp`      | Node-API handles, native event queues, configuration and value conversion        |
-| `bindings/node/index.js`       | Polling, session identity, JavaScript event dispatch                             |
+| `bindings/node/index.js`       | Event dispatch, session identity, WHATWG streams                                 |
 | `bindings/node/index.d.ts`     | Public TypeScript declarations                                                   |
 
 MsQuic is normally fetched at the commit recorded in `CMakeLists.txt`. ls-qpack and

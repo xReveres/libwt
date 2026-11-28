@@ -104,7 +104,7 @@ if (!client.Connect(error))
 Call `client.Close()` when finished. The [C++ API guide](docs/api.md#client-configuration)
 covers the fields and return values.
 
-The local Node.js binding exposes `Server` and `Client`, with `Session` and `Stream` objects for both:
+The local Node.js binding exposes `Server` and `Client`, with `Session` objects for both, modelled on the browser's WebTransport API (promises and WHATWG streams):
 
 ```js
 const { Server } = require('./bindings/node');
@@ -114,14 +114,14 @@ const server = new Server({
   path: '/echo',
 });
 server.on('session', (session) => {
-  session.on('datagram', (data) => session.send(data));
+  session.datagrams.readable.pipeTo(session.datagrams.writable);
 });
-server.start();
+server.start().then(() => console.log('listening'));
 process.on('SIGINT', () => server.stop());
 process.on('SIGTERM', () => server.stop());
 ```
 
-See [Node.js API](docs/node.md) for configuration, events, streams, and the `Client`
+See [Node.js API](docs/node.md) for configuration, sessions, streams, and the `Client`
 example with certificate hashes, and
 [running the examples](docs/building.md#running-the-examples) for local certificates
 and the browser example. A successful send means queued, not delivered.

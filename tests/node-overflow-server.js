@@ -14,18 +14,14 @@ const retained = [];
 server.on('session', (session) => {
   ++sessions;
   retained.push(session);
-  session.on('close', () => {
-    ++closed;
-  });
+  session.closed.then(() => ++closed);
 });
-server.start();
-clearInterval(server.timer);
-server.timer = null;
 const keepAlive = setInterval(() => {}, 1000);
-console.log('READY');
-process.on('SIGTERM', () => {
+server.start().then(() => console.log('READY'));
+process.on('SIGTERM', async () => {
   clearInterval(keepAlive);
-  server.stop();
+  await server.stop();
+  await new Promise((resolve) => setImmediate(resolve));
   const dropped = server.statistics().bridge_dropped_datagrams;
   const sessionDropped = retained.map((session) => session.statistics().bridge_dropped_datagrams);
   const sum = sessionDropped.reduce((count, value) => count + value, 0n);

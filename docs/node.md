@@ -4,17 +4,21 @@ Build with `LIBWT_BUILD_NODE=ON` or the `node` preset before requiring
 `bindings/node`. The binding is a local CommonJS package named `libwt-local`, marked
 `private: true`; there is no npm publication or prebuilt binary installation flow.
 TypeScript declarations are in [`index.d.ts`](../bindings/node/index.d.ts).
-The module exports `Server` for accepting sessions and `Client` for opening them;
-both emit the same `Session` and `Stream` objects.
+The module exports `Server` for accepting sessions and `Client` for opening them; both
+produce the same `Session` objects. The API mirrors the browser's
+[WebTransport API](https://developer.mozilla.org/docs/Web/API/WebTransport): promises,
+WHATWG streams and `WebTransportError`, so client code can be shared between a browser and
+Node.js. Events remain only where browsers have no counterpart: `Server` emits `'session'`
+and `'log'`, `Client` emits `'log'`. Requires Node.js 20 or newer.
 
 ## Example
 
-Save this in the repository root and run it with Node.js after generating the
+Save this as `example.mjs` (top-level `await`) in the repository root and run it with Node.js after generating the
 [example certificates](building.md#running-the-examples):
 
 ```js
-'use strict';
-const { Server } = require('./bindings/node');
+import { createRequire } from 'node:module';
+const { Server } = createRequire(import.meta.url)('./bindings/node');
 
 const server = new Server({
   bindAddress: '127.0.0.1',
@@ -26,13 +30,10 @@ const server = new Server({
 server.on('log', (record) => console.error(record.level, record.message));
 server.on('session', (session) => {
   console.log('Accepted', session.id, session.request.path);
-  session.on('datagram', (data) => {
-    const result = session.send(data);
-    if (result !== 'accepted') console.error('Echo send rejected:', result);
-  });
-  session.on('close', (info) => console.log('Closed', session.id, info.cause, info.closeCode));
+  session.datagrams.readable.pipeTo(session.datagrams.writable); // Echo datagrams.
+  session.closed.then((info) => console.log('Closed', session.id, info.cause, info.closeCode));
 });
-server.start();
+await server.start();
 process.on('SIGINT', () => server.stop());
 process.on('SIGTERM', () => server.stop());
 ```
@@ -79,31 +80,35 @@ resolution. No other libwt runtime environment variables are read by the binding
 
 ## Server
 
-`Server` extends `EventEmitter`.
+`Server` extends `EventEmitter`; its methods that wait return promises.
 
-| Method                                              | Behavior                                                                                                                                                                                                   |
-| --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `start(): void`                                     | Starts the native server; events wake the event loop, no timer. Repeated calls while running are harmless. Throws on startup failure.                                                                      |
-| `stop(): void`                                      | Waits for native shutdown, then polls remaining events. May be called repeatedly.                                                                                                                          |
-| `shutdown({ timeout?, closeCode?, reason? }): void` | Blocks like `stop()`: GOAWAY and DRAIN to every session, waits up to `timeout` ms (default 0), closes the rest with `closeCode`/`reason`, then stops. A client in the same process cannot react meanwhile. |
-| `ref(): this` / `unref(): this`                     | Whether a started server keeps the process alive (default: yes).                                                                                                                                           |
-| `poll(): void`                                      | Drains pending events synchronously. Also useful after failed startup, when nothing was started.                                                                                                           |
-| `reloadCertificate(cert, key): void`                | Transactional rotation; throws on failure. Existing sessions remain open.                                                                                                                                  |
-| `statistics(): EndpointStatistics`                  | Native totals plus `bridge_dropped_datagrams` and `bridge_dropped_logs`.                                                                                                                                   |
+| Method                                                       | Behavior                                                                                                                                                                                                                |
+| ------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `start(): Promise<void>`                                     | Starts the native server; events wake the event loop, no timer. Repeated calls while running are harmless. Rejects on startup failure.                                                                                  |
+| `stop(): Promise<void>`                                      | Waits for native shutdown (a short, blocking wait), then delivers remaining events. May be called repeatedly; waits for a running `shutdown()`.                                                                         |
+| `shutdown({ timeout?, closeCode?, reason? }): Promise<void>` | GOAWAY and DRAIN to every session, waits up to `timeout` ms (default 0) for them to end, closes the rest with `closeCode`/`reason`, then stops. Does not block JavaScript, see below. Concurrent calls share a promise. |
+| `[Symbol.asyncDispose](): Promise<void>`                     | Same as `stop()`, for `await using`.                                                                                                                                                                                    |
+| `ref(): this` / `unref(): this`                              | Whether a started server keeps the process alive (default: yes).                                                                                                                                                        |
+| `poll(): void`                                               | Drains pending events synchronously. Also useful after failed startup, when nothing was started.                                                                                                                        |
+| `reloadCertificate(cert, key): void`                         | Transactional rotation; throws on failure. Existing sessions remain open.                                                                                                                                               |
+| `statistics(): EndpointStatistics`                           | Native totals plus `bridge_dropped_datagrams` and `bridge_dropped_logs`.                                                                                                                                                |
 
 | Event       | Argument                         | When emitted                                                                   |
 | ----------- | -------------------------------- | ------------------------------------------------------------------------------ |
 | `'session'` | `Session`                        | An accepted session is published                                               |
-| `'close'`   | The same `Session`               | That session ends, after its own close event                                   |
 | `'log'`     | `{ level, message, sessionId? }` | Native log record at or above `logLevel`; `sessionId` is a bigint when present |
 
-The server's `'close'` event is a **session close notification**, not a separate
-server-stopped event. Datagram events belong to sessions. Internal `handle` and
-properties are implementation details; application code should use the methods above.
+A session's end is reported by its `closed` promise, not by a server event.
+
+`shutdown()` waits for sessions to end, which needs JavaScript to keep running (peers
+react to the drain, in-process clients too). The native wait therefore runs on the
+libuv thread pool (`napi_async_work`) and the event loop continues delivering events;
+the promise settles after the final events were delivered. Argument errors reject the
+promise. Pass a `timeout` to bound the wait.
 
 ## Client
 
-`Client` extends `EventEmitter` and opens one WebTransport session per QUIC connection.
+`Client` extends `EventEmitter` (for `'log'`) and opens one WebTransport session per QUIC connection.
 It accepts the shared `EndpointConfig` fields (`idleTimeoutMs`, `handshakeTimeoutMs`,
 `maxPendingDatagrams`, `maxIncomingBidirectionalStreams`,
 `maxIncomingUnidirectionalStreams`, `streamSendQueueBytes`) with the same names and
@@ -116,26 +121,22 @@ bounds as the server table above, plus these `ClientConfig` fields:
 | `serverCertificateHashes` | Optional pins, described below; when omitted, the system trust store validates the server certificate |
 
 `new Client(config)` throws for invalid fields: a missing `url`, a malformed hash or
-an out-of-range number. `connect()` throws for a malformed `url` and when a connection
-is already in progress or open.
+an out-of-range number. `connect()` rejects with a plain `Error` for a malformed `url`
+and when a connection is already in progress or open.
 
-| Method                             | Behavior                                                                                                                                       |
-| ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `connect(): void`                  | Starts connecting; events wake the event loop. Throws as described above.                                                                      |
-| `poll(): void`                     | Drains pending events synchronously.                                                                                                           |
-| `close(): void`                    | Closes the connection and delivers pending events. A published session emits its `'close'`; closing before a session exists emits `'failure'`. |
-| `statistics(): EndpointStatistics` | Same counters as `Server.statistics()`, including `bridge_dropped_datagrams` and `bridge_dropped_logs`.                                        |
+| Method                             | Behavior                                                                                                                                                  |
+| ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `connect(): Promise<Session>`      | Starts connecting and resolves with the established session. Rejects with `WebTransportError` (`source: 'session'`) when the connection ends without one. |
+| `poll(): void`                     | Drains pending events synchronously.                                                                                                                      |
+| `close(): Promise<void>`           | Closes the connection; the session's `closed` resolves with cause `'endpoint-stopped'`. A pending `connect()` rejects.                                    |
+| `[Symbol.asyncDispose]()`          | Same as `close()`.                                                                                                                                        |
+| `statistics(): EndpointStatistics` | Same counters as `Server.statistics()`, including `bridge_dropped_datagrams` and `bridge_dropped_logs`.                                                   |
 
-| Event       | Argument                         | When emitted                                                                                                                            |
-| ----------- | -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
-| `'session'` | `Session`                        | The session is established                                                                                                              |
-| `'close'`   | `Session`                        | That session ends                                                                                                                       |
-| `'failure'` | `reason: string`                 | The connection ended without a session: handshake, certificate, SETTINGS, a non-200 response such as 403, or `close()` before a session |
-| `'log'`     | `{ level, message, sessionId? }` | Native log record at or above `logLevel`                                                                                                |
-
-The event-loop reference taken by `connect()` is dropped by itself after `'failure'` or the session's
-`'close'`, so a client process can exit once the connection has ended. `stream.local`
-is true for streams this client opened.
+The only event is `'log'` (`{ level, message, sessionId? }`, at or above `logLevel`).
+`connect()` rejects for handshake and certificate failures, SETTINGS problems, a non-200
+response such as 403 (the message names the status), and `close()` before a session exists.
+The event-loop reference taken by `connect()` is dropped by itself once the connection
+failed or the session closed, so a client process can exit afterwards.
 
 ### Server certificate hashes
 
@@ -154,10 +155,10 @@ const value = crypto.createHash('sha256').update(new crypto.X509Certificate(pem)
 ### Client example
 
 ```js
-'use strict';
-const crypto = require('node:crypto');
-const fs = require('node:fs');
-const { Client } = require('./bindings/node');
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import { createRequire } from 'node:module';
+const { Client } = createRequire(import.meta.url)('./bindings/node');
 
 const pem = fs.readFileSync('build/certs/cert.pem', 'utf8');
 const client = new Client({
@@ -170,89 +171,117 @@ const client = new Client({
   ],
 });
 client.on('log', (record) => console.error(record.level, record.message));
-client.on('failure', (reason) => console.error('Connection failed:', reason));
-client.on('session', (session) => {
-  session.on('datagram', (data) => console.log('Datagram:', data.toString()));
-  session.on('close', () => console.log('Session closed'));
+const session = await client.connect(); // Rejects with WebTransportError on failure.
+session.closed.then(() => console.log('Session closed'));
 
-  const sent = session.send(Buffer.from('hello'));
-  if (sent !== 'accepted') console.error('Datagram rejected:', sent);
+const writer = session.datagrams.writable.getWriter();
+await writer.write(new TextEncoder().encode('hello'));
+const reader = session.datagrams.readable.getReader();
+console.log('Datagram:', Buffer.from((await reader.read()).value).toString());
 
-  // The echo example server above answers datagrams only, so this stream is not echoed.
-  const stream = session.openBidirectionalStream();
-  if (stream === null) {
-    console.error('Stream could not be opened');
-  } else {
-    stream.on('data', (data) => console.log('Stream data:', data.toString()));
-    stream.send(Buffer.from('hello over a stream'), { fin: true });
-  }
-});
-client.connect();
-process.on('SIGINT', () => client.close());
+// The echo example server answers streams too.
+const { readable, writable } = await session.createBidirectionalStream();
+const out = writable.getWriter();
+await out.write(new TextEncoder().encode('hello over a stream'));
+await out.close();
+for await (const chunk of readable) console.log('Stream data:', Buffer.from(chunk).toString());
+await client.close();
 ```
+
+Apart from `require` and the certificate pin, the same code runs in a browser:
+`new WebTransport(url, { serverCertificateHashes })`, `await transport.ready`, and the
+same `datagrams` and stream calls.
 
 ## Session
 
-Instances are created by libwt; `new Session()` is unsupported. `Session` extends
-`EventEmitter` and has these properties and methods:
+Instances are created by libwt; `new Session()` is unsupported. A `Session` is not an
+`EventEmitter`; it follows the browser's `WebTransport` object:
 
-| Member                                       | Meaning                                                                                                                                                                                   |
-| -------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `id: bigint`                                 | Read-only identity within the endpoint                                                                                                                                                    |
-| `request: Request`                           | Read-only frozen metadata: `authority`, `path`, `origin`, `peerAddress` strings and `peerPort` number                                                                                     |
-| `protocolVersion: string`                    | Negotiated WebTransport draft: `draft02`, `draft07` or `draft14`                                                                                                                          |
-| `closed: boolean`                            | Native close state; can become true before the queued close event is delivered                                                                                                            |
-| `send(data: Buffer): SendResult`             | Copies and queues a payload; accepts a Node `Buffer`                                                                                                                                      |
-| `datagrams.maxDatagramSize: number`          | Largest payload `send()` accepts now; may change during the session, 0 when closed or datagrams unavailable                                                                               |
-| `close({ closeCode?, reason? }): void`       | Sends CLOSE_WEBTRANSPORT_SESSION and FIN; harmless after close. `closeCode` is a uint32 (`RangeError` otherwise, default 0), `reason` a string (`TypeError` otherwise), cut to 1024 bytes |
-| `drain(): void`                              | Sends DRAIN_WEBTRANSPORT_SESSION: asks the peer to end the session; the session stays open                                                                                                |
-| `draining: boolean`                          | True once the peer's DRAIN or GOAWAY was delivered as `'draining'`                                                                                                                        |
-| `statistics(): SessionStatistics`            | Native counters plus this session's `bridge_dropped_datagrams`                                                                                                                            |
-| `transportStatistics(): TransportStatistics` | Live sample with an `available` flag                                                                                                                                                      |
+| Member                                                          | Meaning                                                                                                                                                                                   |
+| --------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `id: bigint`                                                    | Read-only identity within the endpoint                                                                                                                                                    |
+| `request: Request`                                              | Read-only frozen metadata: `authority`, `path`, `origin`, `peerAddress` strings and `peerPort` number                                                                                     |
+| `protocolVersion: string`                                       | Negotiated WebTransport draft: `draft02`, `draft07` or `draft14`                                                                                                                          |
+| `ready: Promise<void>`                                          | Already resolved: sessions are published once established. Present so browser code runs unchanged.                                                                                        |
+| `closed: Promise<SessionCloseInfo>`                             | Resolves when the session ends with `{ cause, closeCode, reason, transportError? }`                                                                                                       |
+| `draining: Promise<void>`                                       | Resolves once the peer sent DRAIN or GOAWAY; close the session when ready                                                                                                                 |
+| `datagrams`                                                     | `{ maxDatagramSize, readable, writable }`, see below                                                                                                                                      |
+| `incomingBidirectionalStreams`, `incomingUnidirectionalStreams` | `ReadableStream`s of the streams the peer opens                                                                                                                                           |
+| `createBidirectionalStream()`, `createUnidirectionalStream()`   | Promises of `{ readable, writable }` and of a send stream; reject with `WebTransportError` once the session is closed                                                                     |
+| `close({ closeCode?, reason? }): void`                          | Sends CLOSE_WEBTRANSPORT_SESSION and FIN; harmless after close. `closeCode` is a uint32 (`RangeError` otherwise, default 0), `reason` a string (`TypeError` otherwise), cut to 1024 bytes |
+| `drain(): void`                                                 | Sends DRAIN_WEBTRANSPORT_SESSION: asks the peer to end the session; the session stays open                                                                                                |
+| `statistics(): SessionStatistics`                               | Native counters plus this session's `bridge_dropped_datagrams`                                                                                                                            |
+| `transportStatistics(): TransportStatistics`                    | Live sample with an `available` flag                                                                                                                                                      |
+| `[Symbol.asyncDispose]()`                                       | `close()`, then waits for `closed`                                                                                                                                                        |
 
-`send()` returns `'accepted'`, `'too-large'`, `'queue-full'`, `'closed'`, or `'error'`, matching
-the [C++ send outcomes](api.md#session-operations). Invalid arguments throw.
-`'accepted'` does not confirm delivery. `maxPendingDatagrams` controls incoming
-bridge events, not this outgoing queue.
-
-Streams are opened with `openBidirectionalStream(): Stream | null` and
-`openUnidirectionalStream(): Stream | null` (`null` when the session is closed or MsQuic
-refuses). Session events are `'datagram'` with a copied `Buffer`, `'stream'` with a
-`Stream` for each stream the peer opens, `'draining'` (once, when the peer sent DRAIN or
-GOAWAY; close the session when ready), and `'close'` with `{ cause, closeCode, reason,
-transportError? }`. `cause` is `'local'`, `'peer'`, `'peer-stream-ended'`, `'idle-timeout'`,
+`closed` has `cause` `'local'`, `'peer'`, `'peer-stream-ended'`, `'idle-timeout'`,
 `'connection-lost'`, `'protocol-error'` or `'endpoint-stopped'` (see
 [session end](api.md#session-end)); `closeCode` and `reason` are meaningful for `'local'` and
 `'peer'`; `transportError` is a bigint for transport and protocol causes. The endpoint option
 `closeTimeoutMs` (default 1000) bounds the wait for the peer's FIN after `close()`.
-Retained sessions keep their metadata and counters after shutdown. Sends after
-close normally return `'closed'`; transport samples report `available: false`.
 
-## Stream
+**Difference from browsers:** in a browser `closed` rejects with a `WebTransportError` when
+the connection is lost or the protocol is violated. Here it always resolves and `cause`
+tells what happened, which avoids unhandled rejections from sessions nobody awaits. Code
+that must run in both should handle both outcomes (`await session.closed.catch(...)`).
+`ready` is likewise always resolved, and failures surface from `client.connect()`.
 
-Instances come from `session.on('stream')` or the open methods. `Stream` extends
-`EventEmitter`; semantics follow the [C++ `Stream`](api.md). A stream is an ordered,
-reliable byte stream with no message boundaries: chunk boundaries of `'data'` are arbitrary.
+Retained sessions keep their metadata and counters after shutdown. Transport samples
+report `available: false` once closed.
 
-| Member                                     | Meaning                                                                                                                                                                                   |
-| ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `id: bigint \| null`                       | QUIC stream id; `null` until MsQuic starts a locally opened stream, then refreshed on access                                                                                              |
-| `sessionId: bigint`                        | Owning session's `id`                                                                                                                                                                     |
-| `bidirectional`, `local: boolean`          | `local` is true for streams opened by this endpoint (server or client)                                                                                                                    |
-| `send(data: Buffer, { fin }?): SendResult` | Copies and queues bytes; `fin: true` finishes the send side. `'accepted'`, `'too-large'` (larger than `streamSendQueueBytes`), `'queue-full'` (wait for `'drain'`), `'closed'`, `'error'` |
-| `finish(): SendResult`                     | Sends FIN                                                                                                                                                                                 |
-| `reset(code = 0): void`                    | Aborts the send side (RESET_STREAM) with an unsigned 32-bit WebTransport code                                                                                                             |
-| `stopSending(code = 0): void`              | Asks the peer to stop sending (STOP_SENDING)                                                                                                                                              |
-| `getStatistics(): StreamStatistics`        | Native per-stream counters (`bigint`)                                                                                                                                                     |
+### Datagrams
 
-Events: `'data'` (`Buffer`), `'drain'` (send queue fell to half its limit after a
-`'queue-full'` rejection; repeated notifications before delivery are coalesced), `'finish'`
-(peer FIN, after all its data), `'reset'` and `'stopSending'` (peer code, or `undefined`
-when it does not map to a WebTransport code), and `'close'` (final event). Listeners for
-an incoming stream should be attached synchronously inside the `'stream'` listener;
-native handlers are installed before the stream is published, so nothing is lost
-before then. Session `'close'` is followed by `'close'` on its remaining streams.
-`getStatistics()` and sends remain callable after close (sends return `'closed'`).
+`session.datagrams.readable` is a `ReadableStream` of `Buffer`s. Each session queues up to
+1024 datagrams for it; further ones are dropped (datagrams are unreliable) and counted in
+`bridge_dropped_datagrams`. A stream nobody reads therefore holds a bounded amount.
+`writable` accepts any `Uint8Array` or `ArrayBuffer`. Like browsers it does not report
+delivery and drops datagrams that are too large or find the send queue full; the session's
+`send_rejected_too_large` and `send_rejected_queue_full` count them. `maxDatagramSize` is the
+largest payload sent now; it can change during the session and is 0 when closed. Writing
+after the session ended rejects with a `WebTransportError`.
+
+### Streams
+
+A stream is an ordered, reliable byte stream with no message boundaries; chunk boundaries
+are arbitrary. Streams are WHATWG streams, so `pipeTo()`, `for await`, `tee()` and
+`Duplex.fromWeb()` work:
+
+```js
+const { readable, writable } = await session.createBidirectionalStream();
+await new Response('payload').body.pipeTo(writable);
+for await (const chunk of readable) console.log(chunk.length);
+
+// Classic Node streams: pipeline(), Readable.from(), ...
+const duplex = Duplex.fromWeb(await session.createBidirectionalStream());
+```
+
+Peers only learn of a stream when its first bytes arrive, as in browsers.
+
+`WebTransportReceiveStream` (a `ReadableStream` of `Buffer`s) and `WebTransportSendStream`
+(a `WritableStream`) add:
+
+| Member                                  | Meaning                                                                              |
+| --------------------------------------- | ------------------------------------------------------------------------------------ |
+| `getStats(): Promise<StreamStatistics>` | Native per-stream counters (`bigint`, snake_case; not the browser's field names)     |
+| `id: bigint \| null`                    | QUIC stream id; `null` until MsQuic starts a locally opened stream. Not in browsers. |
+
+- **Receive backpressure:** a `WebTransportReceiveStream` queues up to 256 KiB. While it is
+  full, native receive is paused (the same pause as the bridge's own bound, see below), QUIC
+  flow control holds the peer, and reading resumes it.
+- **Send backpressure:** a `write()` settles once the native queue accepted the bytes. On
+  `'queue-full'` it waits for the native drain notification and retries; chunks larger than
+  the limit (`streamSendQueueBytes`) are split. `close()` sends FIN.
+- **Errors:** `writable.abort(reason)` resets the stream and `readable.cancel(reason)` sends
+  STOP_SENDING, with `reason.streamErrorCode` (a uint32) when `reason` is a
+  `WebTransportError`, otherwise 0. A reset or STOP_SENDING from the peer errors the
+  matching side with `WebTransportError` (`source: 'stream'`, its `streamErrorCode`, or
+  `null` when the code does not map to a WebTransport code). A session that ends errors
+  streams that are still open with `source: 'session'`. The incoming stream lists close
+  when the session closes.
+
+`WebTransportError` is a `DOMException` subclass (`name: 'WebTransportError'`) with
+`source: 'stream' | 'session'` and `streamErrorCode: number | null`. Unlike browsers the
+code is a uint32 rather than 0 to 255.
 
 Server and session statistics gain the `streams_*`, `active_streams` and `stream_*`
 fields documented under [statistics](api.md#statistics); they are snake_case `bigint`s
@@ -273,24 +302,29 @@ console.log(json);
 
 Native callbacks copy events into a mutex-protected queue and wake the JavaScript thread
 through one threadsafe function per endpoint (one wake-up per batch, no polling timer);
-listeners run on the JavaScript thread. A started server keeps the process alive until
+the events settle promises, feed streams and emit `'session'` and `'log'` on the JavaScript
+thread. A started server keeps the process alive until
 `stop()` is called or `server.unref()` is used (`server.ref()` undoes it, as in
-`net.Server`); a client holds the process from `connect()` until `'failure'` or the
-session's `'close'`. One dispatch delivers at most 1024 events and continues via
+`net.Server`); a client holds the process from `connect()` until the connection
+failed or the session closed. One dispatch delivers at most 1024 events and continues via
 `setImmediate`, so a flood cannot starve timers and I/O.
 Event-loop blocking delays delivery and can exhaust bridge capacity.
 
 - Queued datagrams across all sessions are bounded by `maxPendingDatagrams`.
   Overflow drops new incoming bridge events and increments server and session
-  `bridge_dropped_datagrams`. Native receive totals still count those datagrams.
+  `bridge_dropped_datagrams`. Native receive totals still count those datagrams. A second
+  bound applies in JavaScript: `datagrams.readable` holds 1024 datagrams per session and
+  drops (and counts in the same statistic) beyond that.
 - Stream data is never dropped. Each received chunk is copied into the queue. When a
   stream has more than 256 KiB queued, the native data handler is removed (receive is
   paused and QUIC flow control holds the peer; MsQuic re-delivers the data later). The
-  next poll that leaves at most 64 KiB queued for it reinstalls the handler. Bytes
+  next poll that leaves at most 64 KiB queued for it reinstalls the handler. JavaScript
+  can also hold a stream paused: a `WebTransportReceiveStream` whose queue is full does so
+  until it is read, so a slow consumer stalls the sender instead of growing memory. Bytes
   already delivered to the bridge are still queued, so the bound is soft by up to one
   MsQuic receive. Pausing lasts at most until the next poll, so a stalled event loop
   stalls senders rather than losing data or growing memory without bound (per stream).
-- Stream lifecycle events (`'drain'`, `'finish'`, `'reset'`, `'stopSending'`, `'close'`,
+- Stream lifecycle events (drain, finish, reset, stop-sending, close,
   and incoming-stream notifications) are never dropped and are not counted against the
   lifecycle capacity: they are few per stream and streams are bounded per session by
   `maxIncoming*Streams`. A client stream arriving for a session that is not exposed to
@@ -303,11 +337,11 @@ Event-loop blocking delays delivery and can exhaust bridge capacity.
 - These limits apply to the native bridge. `poll()` moves a batch into JavaScript,
   where unprocessed events can remain pending if a listener throws.
 
-Listeners should handle their own errors. An exception propagates from `poll()`;
-when thrown during automatic dispatch it can become an uncaught exception.
-The current event is consumed, while later events remain queued for a subsequent
-poll. Reentrant polling is deferred until the active dispatch completes.
+Exceptions thrown while dispatching an event propagate from `poll()`; during automatic
+dispatch they can become uncaught exceptions. The current event is consumed, while later
+events remain queued for a subsequent poll. Reentrant polling is deferred until the active
+dispatch completes. `'session'` and `'log'` listeners should handle their own errors.
 
-Unlike native transport callbacks, JavaScript listeners may call `stop()`: they
-run after events have crossed the bridge. `stop()` can synchronously invoke
-remaining listeners through its final poll.
+`stop()` may be called from `'session'` listeners and promise callbacks: they run after
+events have crossed the bridge. `stop()` synchronously delivers the remaining events
+through its final poll.

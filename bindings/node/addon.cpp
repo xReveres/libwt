@@ -32,6 +32,7 @@ struct StreamHandle
     // Guarded by Native::mutex.
     size_t buffered = 0; // Received bytes queued for JavaScript.
     bool paused = false; // Native data handler removed; QUIC flow control holds the peer.
+    bool hold = false;   // JavaScript asked to keep the stream paused (its reader is full).
     bool drain_queued = false;
 };
 struct Event
@@ -933,20 +934,57 @@ napi_value Stop(napi_env env, napi_callback_info info)
                      return Undefined(env);
                  });
 }
+// Shutdown waits up to the timeout for sessions to end, so it runs on the thread pool: the
+// event loop keeps delivering events (sessions can react to the drain) and `done` is called
+// on the JavaScript thread afterwards.
+struct ShutdownWork
+{
+    napi_async_work work = nullptr;
+    napi_ref done = nullptr;
+    Native *state;
+    uint32_t timeout, code;
+    std::string reason;
+};
+void ExecuteShutdown(napi_env, void *data)
+{
+    auto *work = static_cast<ShutdownWork *>(data);
+    work->state->server->Shutdown(work->timeout, work->code, work->reason);
+}
+void CompleteShutdown(napi_env env, napi_status, void *data)
+{
+    std::unique_ptr<ShutdownWork> work(static_cast<ShutdownWork *>(data));
+    work->state->Stop();
+    napi_value done, undefined;
+    if (napi_get_reference_value(env, work->done, &done) == napi_ok &&
+        napi_get_undefined(env, &undefined) == napi_ok)
+        napi_call_function(env, undefined, done, 0, nullptr, nullptr);
+    napi_delete_reference(env, work->done);
+    napi_delete_async_work(env, work->work);
+}
 napi_value Shutdown(napi_env env, napi_callback_info info)
 {
     return Guard(env,
                  [&]
                  {
-                     auto args = Args(env, info, 4);
-                     auto *state = Unwrap(env, args[0]);
-                     if (!state->server)
+                     auto args = Args(env, info, 5);
+                     auto work = std::make_unique<ShutdownWork>();
+                     work->state = Unwrap(env, args[0]);
+                     if (!work->state->server)
                          throw std::runtime_error("Not a server");
-                     uint32_t timeout, code;
-                     Check(env, napi_get_value_uint32(env, args[1], &timeout));
-                     Check(env, napi_get_value_uint32(env, args[2], &code));
-                     state->server->Shutdown(timeout, code, Text(env, args[3]));
-                     state->Stop();
+                     Check(env, napi_get_value_uint32(env, args[1], &work->timeout));
+                     Check(env, napi_get_value_uint32(env, args[2], &work->code));
+                     work->reason = Text(env, args[3]);
+                     Check(env, napi_create_reference(env, args[4], 1, &work->done));
+                     napi_value name = String(env, "libwt shutdown");
+                     if (napi_create_async_work(env, nullptr, name, ExecuteShutdown,
+                                                CompleteShutdown, work.get(),
+                                                &work->work) != napi_ok ||
+                         napi_queue_async_work(env, work->work) != napi_ok)
+                     {
+                         napi_delete_reference(env, work->done);
+                         throw std::runtime_error("Could not start shutdown");
+                     }
+                     work.release();
                      return Undefined(env);
                  });
 }
@@ -997,7 +1035,8 @@ napi_value Poll(napi_env env, napi_callback_info info)
                         --state->lifecycle_used;
                 }
                 for (auto &entry : state->streams)
-                    if (entry.second->paused && entry.second->buffered <= Native::StreamLow)
+                    if (entry.second->paused && !entry.second->hold &&
+                        entry.second->buffered <= Native::StreamLow)
                     {
                         entry.second->paused = false;
                         resume.push_back(entry.second);
@@ -1201,6 +1240,37 @@ napi_value StreamAction(napi_env env, napi_callback_info info)
                      return Undefined(env);
                  });
 }
+// (stream, hold, endpoint): keeps the stream paused while JavaScript's reader is full, or
+// lets receive resume (at once if little is queued, otherwise at the next Poll).
+napi_value StreamPause(napi_env env, napi_callback_info info)
+{
+    return Guard(env,
+                 [&]
+                 {
+                     auto args = Args(env, info, 3);
+                     auto handle = UnwrapStream(env, args[0]);
+                     bool hold;
+                     Check(env, napi_get_value_bool(env, args[1], &hold));
+                     auto *state = Unwrap(env, args[2]);
+                     bool pause = false, resume = false;
+                     {
+                         std::lock_guard<std::mutex> lock(state->mutex);
+                         handle->hold = hold;
+                         if (hold && !handle->paused)
+                             pause = handle->paused = true;
+                         else if (!hold && handle->paused && handle->buffered <= Native::StreamLow)
+                         {
+                             handle->paused = false;
+                             resume = true;
+                         }
+                     }
+                     if (pause)
+                         handle->stream->SetDataHandler(nullptr);
+                     else if (resume)
+                         InstallData(state, handle);
+                     return Undefined(env);
+                 });
+}
 napi_value StreamStats(napi_env env, napi_callback_info info)
 {
     return Guard(env,
@@ -1298,6 +1368,7 @@ napi_value Init(napi_env env, napi_value exports)
         {"openStream", nullptr, OpenStream, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"streamSend", nullptr, StreamSend, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"streamAction", nullptr, StreamAction, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"streamPause", nullptr, StreamPause, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"streamStatistics", nullptr, StreamStats, nullptr, nullptr, nullptr, napi_default,
          nullptr},
         {"streamId", nullptr, StreamId, nullptr, nullptr, nullptr, napi_default, nullptr}};
