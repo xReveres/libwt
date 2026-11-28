@@ -27,8 +27,9 @@ bool detail::Endpoint::Connection::Capsules(Stream &stream, const uint8_t *data,
             if (length < MinCloseCapsuleBytes || length > MaxCloseCapsuleBytes)
                 return false;
             stream.finished = true;
-            FinishSession();
-            Send(stream, {}, QUIC_SEND_FLAG_FIN);
+            FinishSession(ParseCloseCapsule(stream.capsules.data() + offset, length));
+            if (!stream.fin_sent.exchange(true))
+                Send(stream, {}, QUIC_SEND_FLAG_FIN);
             stream.capsules.clear();
             return true;
         }

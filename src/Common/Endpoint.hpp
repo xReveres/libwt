@@ -26,8 +26,9 @@ struct Session::Impl
     std::mutex handler_mutex;
     Session::DatagramHandler datagram_handler;
     bool closed = false;
+    std::optional<SessionCloseInfo> close_info; // Guarded by handler_mutex.
     std::function<DatagramResult(const void *, size_t)> send;
-    std::function<void()> close;
+    std::function<void(uint32_t, std::string)> close;
     std::function<TransportStatistics()> transport;
     std::function<size_t()> datagram_limit;
     std::function<StreamPtr(bool bidirectional)> open;
@@ -88,6 +89,7 @@ struct Endpoint
         bool pending_connect = false;
         bool session_stream = false;
         bool finished = false;
+        std::atomic<bool> fin_sent{false}; // CONNECT stream: our FIN is already queued.
         StreamPtr app; // Set once this is an accepted or opened WebTransport stream.
         Bytes input;
         Bytes capsules;
@@ -130,6 +132,7 @@ struct Endpoint
         uint64_t session_stream_id = 0;
         Request request;
         const bool client;
+        std::optional<SessionCloseInfo> close_info; // First cause wins; guarded by send_mutex.
         std::string failure; // Client: why the connection ended without a session.
         std::string authority, path, origin; // Client: the CONNECT request to send.
         Connection(Endpoint &endpoint, HQUIC quic, bool is_client = false)
@@ -137,9 +140,15 @@ struct Endpoint
         {
         }
 
+        void Cause(SessionCloseCause cause, uint32_t code = 0, std::string reason = {},
+                   std::optional<uint64_t> error = {}) // Caller holds send_mutex.
+        {
+            if (!close_info)
+                close_info = SessionCloseInfo{cause, code, std::move(reason), error};
+        }
         bool ShutdownLocked(uint64_t error);
         void Shutdown(uint64_t error);
-        void CloseSession(uint64_t id);
+        void CloseSession(uint64_t id, uint32_t code, std::string reason);
         TransportStatistics GetTransportStatistics(uint64_t id);
         // Largest datagram payload session id can send now; nullopt when it cannot
         // send datagrams at all. Caller holds send_mutex.
@@ -147,7 +156,8 @@ struct Endpoint
         DatagramResult SendDatagram(uint64_t id, const void *data, size_t size,
                                     const std::shared_ptr<detail::SessionCounters> &counters);
         bool Send(Stream &stream, Bytes bytes, QUIC_SEND_FLAGS flags = QUIC_SEND_FLAG_NONE);
-        void FinishSession();
+        // Records cause unless an earlier one exists, then ends the session (on_close).
+        void FinishSession(std::optional<SessionCloseInfo> cause = {});
         std::vector<std::shared_ptr<Stream>> StreamSnapshot();
         void Track(const std::shared_ptr<Stream> &stream);
         StreamPtr NewAppStream(const SessionPtr &owner_session, bool bidirectional, bool local);

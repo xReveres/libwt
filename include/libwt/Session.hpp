@@ -7,6 +7,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 
 namespace libwt
 {
@@ -58,6 +59,26 @@ enum class ProtocolVersion
     Draft14  // SETTINGS_WT_MAX_SESSIONS (0x14e9cd29)
 };
 
+enum class SessionCloseCause
+{
+    LocalClose,      // Session::Close() on this side.
+    PeerClose,       // CLOSE_WEBTRANSPORT_SESSION capsule from the peer.
+    PeerStreamEnded, // Peer ended the CONNECT stream without a capsule (code 0, empty reason).
+    IdleTimeout,     // idle_timeout_ms elapsed.
+    ConnectionLost,  // Transport failure or the peer closed the QUIC connection.
+    ProtocolError,   // HTTP/3 or WebTransport violation detected locally.
+    EndpointStopped  // Server::Stop() / Client::Close().
+};
+
+struct SessionCloseInfo
+{
+    SessionCloseCause cause = SessionCloseCause::ConnectionLost;
+    uint32_t code = 0;  // WebTransport application code (LocalClose, PeerClose).
+    std::string reason; // UTF-8, at most 1024 bytes.
+    // HTTP/3 error code or QUIC_STATUS when the transport or a protocol error ended it.
+    std::optional<uint64_t> transport_error;
+};
+
 struct Request
 {
     std::string authority;
@@ -90,6 +111,11 @@ struct EndpointConfig
     // H3_REQUEST_REJECTED. Zero disables that kind of incoming stream.
     uint16_t max_incoming_bidirectional_streams = 16;
     uint16_t max_incoming_unidirectional_streams = 16;
+    // After Session::Close sends the CLOSE capsule and FIN, how long to wait for the peer's
+    // FIN. Implemented as the connection idle timeout, so it counts from the last packet
+    // received and the connection then ends silently (no CONNECTION_CLOSE). When the peer's
+    // FIN arrives first, the connection is closed with H3_NO_ERROR. Zero is treated as 1.
+    uint32_t close_timeout_ms = 1000;
     // Per-stream bound on bytes accepted by Stream::Send and not yet completed by MsQuic.
     size_t stream_send_queue_bytes = 256 * 1024;
 
@@ -97,7 +123,8 @@ struct EndpointConfig
     // concurrently. Do not stop/destruct the owning Server or Client from a callback.
     // Server: called after HTTP 200 is queued. Client: called after HTTP 200 arrives.
     std::function<void(const SessionPtr &)> on_session;
-    std::function<void(const SessionPtr &)> on_close;
+    // Called once per session, with the first cause that ended it.
+    std::function<void(const SessionPtr &, const SessionCloseInfo &)> on_close;
     std::function<void(const LogRecord &)> on_log;
 };
 
@@ -161,7 +188,12 @@ class Session
     // Largest size TrySendDatagram accepts now; 0 when datagrams are unavailable or the
     // session is closed. Thread-safe; may change during the session (PMTU, datagram state).
     size_t MaxDatagramSize() const;
-    void Close();
+    // Sends CLOSE_WEBTRANSPORT_SESSION and FIN; the session is closed for the application at
+    // once and on_close runs when the peer finishes the CONNECT stream or close_timeout_ms
+    // passes. reason is cut to 1024 bytes at a UTF-8 boundary.
+    void Close(uint32_t code = 0, std::string_view reason = {});
+    // nullopt until on_close is called. Thread-safe.
+    std::optional<SessionCloseInfo> GetCloseInfo() const;
     uint64_t Id() const;
     TransportStatistics GetTransportStatistics() const;
     SessionStatistics GetStatistics() const;

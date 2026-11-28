@@ -101,6 +101,7 @@ struct Events
     int c_session = 0, c_close = 0, c_fail = 0;
     int s_session = 0, s_close = 0, s_request = 0;
     std::string fail_reason;
+    std::optional<SessionCloseInfo> c_info, s_info; // From on_close.
     SessionPtr client_session, server_session;
     Request server_request;
     std::vector<std::string> client_datagrams;
@@ -128,6 +129,7 @@ struct Fixture
 {
     Events ev;
     std::atomic<bool> accept{true};
+    uint32_t idle_ms = 30000;
     uint16_t port = 0;
     std::unique_ptr<Server> server;
     std::unique_ptr<Client> client;
@@ -178,7 +180,13 @@ struct Fixture
                 ++e->s_session;
             });
         };
-        c.on_close = [e](const SessionPtr &) { Update(*e, [&] { ++e->s_close; }); };
+        c.idle_timeout_ms = idle_ms;
+        c.on_close = [e](const SessionPtr &, const SessionCloseInfo &i) {
+            Update(*e, [&] {
+                e->s_info = i;
+                ++e->s_close;
+            });
+        };
         server = std::make_unique<Server>(std::move(c));
         std::string err;
         if (!server->Start(err))
@@ -232,7 +240,13 @@ struct Fixture
                 ++e->c_session;
             });
         };
-        c.on_close = [e](const SessionPtr &) { Update(*e, [&] { ++e->c_close; }); };
+        c.idle_timeout_ms = idle_ms;
+        c.on_close = [e](const SessionPtr &, const SessionCloseInfo &i) {
+            Update(*e, [&] {
+                e->c_info = i;
+                ++e->c_close;
+            });
+        };
         c.on_failure = [e](const std::string &reason) {
             Update(*e, [&] {
                 ++e->c_fail;
@@ -420,6 +434,84 @@ bool TestClose()
     return true;
 }
 
+bool Is(const std::optional<SessionCloseInfo> &info, SessionCloseCause cause, uint32_t code = 0,
+        const std::string &reason = {})
+{
+    return info && info->cause == cause && info->code == code && info->reason == reason;
+}
+
+bool TestCloseInfo()
+{
+    for (bool by_client : {true, false})
+    {
+        Fixture f;
+        CHECK(f.Up());
+        SessionPtr closer, other;
+        {
+            std::lock_guard<std::mutex> lock(f.ev.m);
+            closer = by_client ? f.ev.client_session : f.ev.server_session;
+            other = by_client ? f.ev.server_session : f.ev.client_session;
+        }
+        CHECK(!closer->GetCloseInfo() && !other->GetCloseInfo());
+        closer->Close(7, "bye");
+        CHECK(WaitUntil(f.ev, [&] { return f.ev.c_close == 1 && f.ev.s_close == 1; }));
+        std::lock_guard<std::mutex> lock(f.ev.m);
+        const auto &local = by_client ? f.ev.c_info : f.ev.s_info;
+        const auto &peer = by_client ? f.ev.s_info : f.ev.c_info;
+        CHECK(Is(local, SessionCloseCause::LocalClose, 7, "bye"));
+        CHECK(Is(peer, SessionCloseCause::PeerClose, 7, "bye"));
+        CHECK(closer->GetCloseInfo()->cause == SessionCloseCause::LocalClose);
+        CHECK(other->GetCloseInfo()->reason == "bye");
+        closer->Close(8, "again"); // Ignored.
+    }
+    {
+        // A reason over 1024 bytes is cut at a character boundary: 511 x U+00E9 + 'a'.
+        Fixture f;
+        CHECK(f.Up());
+        std::string reason;
+        for (int i = 0; i < 513; ++i)
+            reason += "\xc3\xa9";
+        SessionPtr s;
+        {
+            std::lock_guard<std::mutex> lock(f.ev.m);
+            s = f.ev.client_session;
+        }
+        s->Close(0xffffffff, reason);
+        CHECK(WaitUntil(f.ev, [&] { return f.ev.s_close == 1; }));
+        std::lock_guard<std::mutex> lock(f.ev.m);
+        CHECK(Is(f.ev.s_info, SessionCloseCause::PeerClose, 0xffffffff, reason.substr(0, 1024)));
+    }
+    {
+        Fixture f;
+        f.idle_ms = 500;
+        CHECK(f.Up());
+        CHECK(WaitUntil(f.ev, [&] { return f.ev.c_close == 1 && f.ev.s_close == 1; }, 5000));
+        std::lock_guard<std::mutex> lock(f.ev.m);
+        CHECK(Is(f.ev.c_info, SessionCloseCause::IdleTimeout));
+        CHECK(Is(f.ev.s_info, SessionCloseCause::IdleTimeout));
+    }
+    {
+        Fixture f;
+        CHECK(f.Up());
+        f.server->Stop();
+        CHECK(WaitUntil(f.ev, [&] { return f.ev.c_close == 1 && f.ev.s_close == 1; }));
+        std::lock_guard<std::mutex> lock(f.ev.m);
+        CHECK(Is(f.ev.s_info, SessionCloseCause::EndpointStopped));
+        CHECK(f.ev.c_info->cause == SessionCloseCause::ConnectionLost);
+        CHECK(f.ev.c_info->transport_error == 0x100);
+    }
+    {
+        Fixture f;
+        CHECK(f.Up());
+        f.client->Close();
+        CHECK(WaitUntil(f.ev, [&] { return f.ev.c_close == 1 && f.ev.s_close == 1; }));
+        std::lock_guard<std::mutex> lock(f.ev.m);
+        CHECK(Is(f.ev.c_info, SessionCloseCause::EndpointStopped));
+        CHECK(f.ev.s_info->cause == SessionCloseCause::ConnectionLost);
+    }
+    return true;
+}
+
 bool TestReject()
 {
     Fixture f;
@@ -565,6 +657,7 @@ int main()
         {"client bidi stream", TestClientBidiStream},
         {"server-opened streams", TestServerOpenedStreams},
         {"close", TestClose},
+        {"close info", TestCloseInfo},
         {"reject 403", TestReject},
         {"verify_certificate", TestVerifyCertificate},
         {"system trust fails", TestSystemTrustFails},

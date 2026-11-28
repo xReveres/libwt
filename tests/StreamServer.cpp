@@ -57,6 +57,14 @@ const char *Name(libwt::StreamSendResult result)
     }
 }
 
+const char *Name(libwt::SessionCloseCause cause)
+{
+    static constexpr const char *names[] = {"LocalClose",     "PeerClose",    "PeerStreamEnded",
+                                            "IdleTimeout",    "ConnectionLost", "ProtocolError",
+                                            "EndpointStopped"};
+    return names[size_t(cause)];
+}
+
 const char *Name(libwt::StreamEventType type)
 {
     switch (type)
@@ -322,8 +330,15 @@ int main(int argc, char **argv)
             [state](libwt::Session &active, const uint8_t *data, size_t size)
             {
                 const std::string command(reinterpret_cast<const char *>(data), size);
-                if (command == "close")
-                    active.Close();
+                if (command.rfind("close", 0) == 0)
+                {
+                    // "close" or "close <code> <reason without spaces>".
+                    std::istringstream arguments(command.substr(5));
+                    uint32_t code = 0;
+                    std::string reason;
+                    arguments >> code >> reason;
+                    active.Close(code, reason);
+                }
                 else if (command == "stats")
                     Stats("SESSION_STATS", active.Id(), active.GetStatistics());
                 else if (command == "ids")
@@ -419,7 +434,7 @@ int main(int argc, char **argv)
             state->kept = {bidi, uni};
         }
     };
-    config.on_close = [&](const libwt::SessionPtr &session)
+    config.on_close = [&](const libwt::SessionPtr &session, const libwt::SessionCloseInfo &info)
     {
         std::shared_ptr<SessionState> state;
         {
@@ -435,7 +450,10 @@ int main(int argc, char **argv)
         const auto after_close = kept.empty() ? "n/a" : Name(kept.front()->Send("x", 1));
         // Every stream must have seen Closed before on_close runs.
         Stats("ON_CLOSE_STATS", session->Id(), session->GetStatistics());
-        Line() << "ON_CLOSE session=" << session->Id() << " closed_events=" << state->closed_events
+        Line() << "ON_CLOSE session=" << session->Id() << " cause=" << Name(info.cause)
+               << " code=" << info.code << " reason=" << info.reason
+               << " same_info=" << (session->GetCloseInfo()->reason == info.reason)
+               << " closed_events=" << state->closed_events
                << " send_after_close=" << after_close
                << " open_after_close=" << (session->OpenBidirectionalStream() ? "stream" : "null")
                << " open_uni_after_close="

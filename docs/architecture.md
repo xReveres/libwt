@@ -82,8 +82,11 @@ Applications do not need to include their headers.
    If the response cannot be queued, no session or close callback is published.
 6. Datagram payloads are associated with the CONNECT stream using the HTTP/3 quarter-stream ID.
 7. Streams are associated with the session by its CONNECT stream ID (see [streams](#streams)).
-8. Closing a session through the public API shuts down its QUIC connection. A peer
-   close capsule or request-stream closure also ends the session.
+8. `Session::Close(code, reason)` sends a CLOSE_WEBTRANSPORT_SESSION capsule and FIN on the
+   CONNECT stream and sets the connection idle timeout to `close_timeout_ms`. The session ends
+   when the peer's FIN arrives (the connection is then closed with `H3_NO_ERROR`) or the
+   timeout expires. A peer close capsule (answered with FIN) or request-stream closure also
+   ends the session. `on_close` receives the first recorded cause.
 
 ### Client
 
@@ -99,7 +102,7 @@ Applications do not need to include their headers.
 6. Datagrams, streams, and close capsules follow the server rules. Server-opened streams reach
    the session's stream handler.
 7. A published session ends through `Close()`, a CLOSE capsule, or connection loss, and
-   `on_close` runs. `Client::Close()` waits for callbacks.
+   `on_close` runs with the cause (see [session end](api.md#session-end)). `Client::Close()` waits for callbacks.
 
 The server owns active connections, and each connection owns its active session.
 Public session handles use shared ownership; their operations refer back to a
@@ -127,6 +130,8 @@ no message boundaries.
   flow control applies underneath. A stream without a data handler stops receiving
   and the peer is held back by flow control.
 - Application error codes map to HTTP/3 codes `0x52e4a40fa8db + n + n/0x1e`.
+- The CLOSE capsule carries a 4-byte code and a UTF-8 reason of at most 1024 bytes; a longer
+  capsule is a protocol error and a longer local reason is cut at a character boundary.
 - Ending a session resets every stream with `WEBTRANSPORT_SESSION_GONE` and delivers
   each stream's `Closed` event before the session's `on_close`.
 

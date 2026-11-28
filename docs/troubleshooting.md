@@ -85,6 +85,17 @@ Reduce the payload; there is no built-in fragmentation API.
 of 64 per connection, shared with control sends. Apply application pacing or retry
 later if appropriate. Do not spin in a callback waiting for capacity.
 
+**Why did a session end?** Read `cause` from `on_close` / the `'close'` event. `LocalClose`
+and `PeerClose` carry the application code and reason. `PeerStreamEnded` is a peer that
+ended the CONNECT stream without a capsule. `IdleTimeout` means no packets for
+`idle_timeout_ms`. `ConnectionLost` has `transport_error`: the peer's CONNECTION_CLOSE code
+or a local QUIC status. `ProtocolError` has the HTTP/3 error code this side closed with, so
+check the log. `EndpointStopped` is a local `Stop()`/`Close()`. A browser that closes the
+page also shows as `PeerClose` or `ConnectionLost`.
+
+**After `Close()` the session stays open for a moment.** `on_close` runs when the peer
+finishes the CONNECT stream, or after `close_timeout_ms` without packets from it.
+
 **Send returns `State` / `'state'`.** The session may be closing or closed, or
 datagram sending may be unavailable. Use session close notifications to stop
 producing data. A previously accepted send still has no delivery guarantee.

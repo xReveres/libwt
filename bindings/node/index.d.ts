@@ -17,6 +17,8 @@ export interface LogRecord {
 export interface EndpointConfig {
   idleTimeoutMs?: number;
   handshakeTimeoutMs?: number;
+  /** Wait for the peer's FIN after `session.close()` before closing the connection (default 1000). */
+  closeTimeoutMs?: number;
   maxPendingDatagrams?: number;
   maxIncomingBidirectionalStreams?: number;
   maxIncomingUnidirectionalStreams?: number;
@@ -165,6 +167,22 @@ export class Stream extends EventEmitter {
   on(event: 'drain' | 'finish' | 'close', listener: () => void): this;
   on(event: 'reset' | 'stopSending', listener: (code: number | undefined) => void): this;
 }
+export interface SessionCloseInfo {
+  cause:
+    | 'local'
+    | 'peer'
+    | 'peer-stream-ended'
+    | 'idle-timeout'
+    | 'connection-lost'
+    | 'protocol-error'
+    | 'endpoint-stopped';
+  /** WebTransport application code; 0 unless `cause` is 'local' or 'peer'. */
+  closeCode: number;
+  /** UTF-8, at most 1024 bytes. */
+  reason: string;
+  /** HTTP/3 error code or QUIC status for transport and protocol causes. */
+  transportError?: bigint;
+}
 export class Session extends EventEmitter {
   private constructor();
   readonly id: bigint;
@@ -178,14 +196,19 @@ export class Session extends EventEmitter {
    */
   readonly datagrams: { readonly maxDatagramSize: number };
   send(data: Buffer): DatagramResult;
-  close(): void;
+  /**
+   * Sends CLOSE_WEBTRANSPORT_SESSION; 'close' follows when the peer finishes the CONNECT stream
+   * or `closeTimeoutMs` passes. Throws RangeError for a `closeCode` outside uint32 and TypeError
+   * for a non-string `reason`; `reason` is cut to 1024 bytes at a UTF-8 boundary.
+   */
+  close(options?: { closeCode?: number; reason?: string }): void;
   openBidirectionalStream(): Stream | null;
   openUnidirectionalStream(): Stream | null;
   statistics(): SessionStatistics;
   transportStatistics(): TransportStatistics;
   on(event: 'datagram', listener: (data: Buffer) => void): this;
   on(event: 'stream', listener: (stream: Stream) => void): this;
-  on(event: 'close', listener: () => void): this;
+  on(event: 'close', listener: (info: SessionCloseInfo) => void): this;
 }
 export class Server extends EventEmitter {
   constructor(config: Config);

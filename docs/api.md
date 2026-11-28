@@ -60,22 +60,23 @@ in `on_request` when your application needs stricter admission.
 are supplied through this object; the native library reads no application-specific
 environment variables or configuration files.
 
-| Field                                 | Default       | Meaning                                                                           |
-| ------------------------------------- | ------------- | --------------------------------------------------------------------------------- |
-| `bind_address`                        | `"127.0.0.1"` | Numeric IP address used by the listener                                           |
-| `port`                                | `4433`        | UDP port (`uint16_t`)                                                             |
-| `certificate_file`                    | Empty         | PEM certificate file, required to start                                           |
-| `private_key_file`                    | Empty         | PEM private key file, required to start                                           |
-| `idle_timeout_ms`                     | `30000`       | Passed to MsQuic as the connection idle timeout                                   |
-| `handshake_timeout_ms`                | `5000`        | Passed to MsQuic as the handshake idle timeout                                    |
-| `max_connections`                     | `1024`        | Maximum tracked connections; must be positive                                     |
-| `max_incoming_bidirectional_streams`  | `16`          | Concurrent client-opened bidirectional streams per session; `0` disables          |
-| `max_incoming_unidirectional_streams` | `16`          | Concurrent client-opened unidirectional streams per session; `0` disables         |
-| `stream_send_queue_bytes`             | `256 KiB`     | Per-stream bound on bytes accepted by `Send` and not yet completed by MsQuic      |
-| `on_request`                          | Unset         | `bool(const Request&)`; unset or false rejects CONNECT with 403                   |
-| `on_session`                          | Unset         | `void(const SessionPtr&)`; called after HTTP 200 is queued and sending is enabled |
-| `on_close`                            | Unset         | `void(const SessionPtr&)`; called when a published session ends                   |
-| `on_log`                              | Unset         | `void(const LogRecord&)`; warnings and errors                                     |
+| Field                                 | Default       | Meaning                                                                             |
+| ------------------------------------- | ------------- | ----------------------------------------------------------------------------------- |
+| `bind_address`                        | `"127.0.0.1"` | Numeric IP address used by the listener                                             |
+| `port`                                | `4433`        | UDP port (`uint16_t`)                                                               |
+| `certificate_file`                    | Empty         | PEM certificate file, required to start                                             |
+| `private_key_file`                    | Empty         | PEM private key file, required to start                                             |
+| `idle_timeout_ms`                     | `30000`       | Passed to MsQuic as the connection idle timeout                                     |
+| `handshake_timeout_ms`                | `5000`        | Passed to MsQuic as the handshake idle timeout                                      |
+| `max_connections`                     | `1024`        | Maximum tracked connections; must be positive                                       |
+| `max_incoming_bidirectional_streams`  | `16`          | Concurrent client-opened bidirectional streams per session; `0` disables            |
+| `max_incoming_unidirectional_streams` | `16`          | Concurrent client-opened unidirectional streams per session; `0` disables           |
+| `stream_send_queue_bytes`             | `256 KiB`     | Per-stream bound on bytes accepted by `Send` and not yet completed by MsQuic        |
+| `close_timeout_ms`                    | `1000`        | How long `Session::Close` waits for the peer's FIN; see [session end](#session-end) |
+| `on_request`                          | Unset         | `bool(const Request&)`; unset or false rejects CONNECT with 403                     |
+| `on_session`                          | Unset         | `void(const SessionPtr&)`; called after HTTP 200 is queued and sending is enabled   |
+| `on_close`                            | Unset         | `void(const SessionPtr&, const SessionCloseInfo&)`; a published session ended       |
+| `on_log`                              | Unset         | `void(const LogRecord&)`; warnings and errors                                       |
 
 `ServerConfig` extends `EndpointConfig`. The timeout, stream-limit, send-queue, and
 `on_session`/`on_close`/`on_log` fields are shared with `ClientConfig`.
@@ -139,7 +140,8 @@ Session operations apply to server and client sessions alike.
 | --------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
 | `bool SendDatagram(const void *data, size_t size)`              | Convenience wrapper: true only for `Accepted`.                                          |
 | `DatagramResult TrySendDatagram(const void *data, size_t size)` | Copies and queues a payload or returns an immediate rejection reason.                   |
-| `void Close()`                                                  | Initiates shutdown of this session's QUIC connection; completion is asynchronous.       |
+| `void Close(uint32_t code = 0, std::string_view reason = {})`   | Sends the CLOSE capsule and FIN; asynchronous, see [session end](#session-end).         |
+| `std::optional<SessionCloseInfo> GetCloseInfo() const`          | `nullopt` until `on_close` is called, then the same info.                               |
 | `uint64_t Id() const`                                           | Session identifier assigned by its server; distinct from the QUIC stream ID.            |
 | `const Request &GetRequest() const`                             | Immutable metadata valid while the session object remains alive.                        |
 | `ProtocolVersion GetProtocolVersion() const`                    | `Draft02`, `Draft07` or `Draft14`: the newest draft the peer advertised.                |
@@ -264,6 +266,33 @@ limit is reported later as `Closed` without data.
 **Error codes.** Application codes are `uint32_t` WebTransport codes, mapped to HTTP/3
 codes `0x52e4a40fa8db + n + n/0x1e`. `StreamEvent::error_code` is set for `Reset` and
 `StopSending` when the peer's code maps, and empty otherwise.
+
+#### Session end
+
+`on_close` receives a `SessionCloseInfo` with the first cause that ended the session
+(a later one never replaces it):
+
+| `cause`           | Meaning                                                  | `code` / `reason` | `transport_error`   |
+| ----------------- | -------------------------------------------------------- | ----------------- | ------------------- |
+| `LocalClose`      | `Session::Close()` on this side                          | As passed         |                     |
+| `PeerClose`       | CLOSE_WEBTRANSPORT_SESSION capsule from the peer         | From the capsule  |                     |
+| `PeerStreamEnded` | Peer ended the CONNECT stream without a capsule          | 0 / empty         |                     |
+| `IdleTimeout`     | `idle_timeout_ms` elapsed                                | 0 / empty         |                     |
+| `ConnectionLost`  | Transport failure or the peer closed the QUIC connection | 0 / empty         | QUIC status or code |
+| `ProtocolError`   | HTTP/3 or WebTransport violation detected locally        | 0 / empty         | HTTP/3 error code   |
+| `EndpointStopped` | `Server::Stop()` / `Client::Close()`                     | 0 / empty         |                     |
+
+`Close(code, reason)` sends the capsule (type `0x2843`, 4-byte big-endian code, UTF-8 reason)
+in a DATA frame on the CONNECT stream with FIN; browsers report it as `closeCode`/`reason`
+in `WebTransport.closed`. A reason over 1024 bytes is cut at a UTF-8 boundary, and invalid
+UTF-8 is cut to its valid prefix with a warning. From that call the session is closed for
+the application (`SendDatagram` and `Send` return `State`, opening streams returns `nullptr`).
+`on_close` runs when the peer finishes the CONNECT stream, after which the QUIC connection is
+closed with `H3_NO_ERROR`; if no FIN arrives, after `close_timeout_ms` of silence from the
+peer. That timeout is the connection idle timeout, restarted by every received packet, and
+the connection then ends without a CONNECTION_CLOSE frame. A received capsule is decoded the
+same way; a reason that is not valid UTF-8 is cut to its valid prefix. Only the first
+`Close()` has an effect.
 
 **Lifecycle.** Session end (`Close()`, a CLOSE capsule, connection loss, or `Server::Stop()`)
 resets every stream with `WEBTRANSPORT_SESSION_GONE` (`0x170d7b68`) and delivers each

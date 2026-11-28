@@ -11,6 +11,7 @@ then handle each accepted session through the C++ callback API or Node.js events
 
 - Datagram send and receive with copied outgoing payloads and explicit rejection reasons; `MaxDatagramSize()` reports the current payload limit.
 - Bidirectional streams (client- or server-opened) and unidirectional streams (server-opened send-only, client-opened receive-only) on the same session, with bounded per-stream send queues, flow-controlled receive, and per-stream statistics.
+- Session close codes and reasons: `Session::Close(code, reason)` sends the WebTransport CLOSE capsule, and `on_close` reports why every session ended.
 - Request metadata and admission checks before a session is exposed to the application.
 - One accepted WebTransport session per QUIC connection.
 - Native `Client` for one WebTransport session per QUIC connection, with a certificate callback that can replace trust-store validation (for example, SHA-256 pinning).
@@ -68,6 +69,9 @@ config.on_session = [](const libwt::SessionPtr &session) {
     session->SetDatagramHandler([](libwt::Session &active, const uint8_t *data, size_t size) {
         active.SendDatagram(data, size);
     });
+};
+config.on_close = [](const libwt::SessionPtr &, const libwt::SessionCloseInfo &info) {
+    // info.cause, info.code and info.reason say why the session ended.
 };
 ```
 

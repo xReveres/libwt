@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace libwt::detail
@@ -36,7 +37,8 @@ constexpr uint64_t WebTransportStreamFrame = 0x41;
 constexpr uint64_t CloseWebTransportSessionCapsule = 0x2843;
 constexpr uint64_t DrainWebTransportSessionCapsule = 0x78ae;
 constexpr uint64_t MinCloseCapsuleBytes = 4;
-constexpr uint64_t MaxCloseCapsuleBytes = 1028;
+constexpr size_t MaxCloseReasonBytes = 1024;
+constexpr uint64_t MaxCloseCapsuleBytes = MinCloseCapsuleBytes + MaxCloseReasonBytes;
 constexpr uint64_t QpackMaxTableCapacitySetting = 1;
 constexpr uint64_t ReservedHttp2SettingFirst = 2;
 constexpr uint64_t ReservedHttp2SettingLast = 5;
@@ -100,6 +102,12 @@ struct PeerSettings
                                                : ProtocolVersion::Draft02;
     }
 };
+// Length of the longest valid UTF-8 prefix of text that is at most limit bytes.
+size_t Utf8Prefix(std::string_view text, size_t limit = SIZE_MAX);
+// DATA frame holding a CLOSE_WEBTRANSPORT_SESSION capsule; reason is cut like Utf8Prefix.
+Bytes CloseCapsule(uint32_t code, std::string_view reason);
+// Capsule value (code, reason) from a peer; a reason that is not valid UTF-8 is cut.
+SessionCloseInfo ParseCloseCapsule(const uint8_t *data, size_t size);
 bool ParseSettings(const uint8_t *data, size_t size, PeerSettings &settings);
 
 struct ConnectHeaders

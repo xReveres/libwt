@@ -43,6 +43,7 @@ struct Event
     std::shared_ptr<StreamHandle> stream;
     std::optional<uint32_t> code;
     std::optional<libwt::LogRecord> record;
+    std::optional<libwt::SessionCloseInfo> close;
     Event(std::string kind, uint64_t session_id, std::shared_ptr<SessionHandle> session)
         : type(std::move(kind)), id(session_id), handle(std::move(session))
     {
@@ -485,6 +486,8 @@ void ParseEndpoint(napi_env env, napi_value config_value, Native *native,
         OptionalUint(env, config_value, "idleTimeoutMs", config.idle_timeout_ms);
     config.handshake_timeout_ms =
         OptionalUint(env, config_value, "handshakeTimeoutMs", config.handshake_timeout_ms);
+    config.close_timeout_ms =
+        OptionalUint(env, config_value, "closeTimeoutMs", config.close_timeout_ms);
     native->datagram_limit = OptionalUint(env, config_value, "maxPendingDatagrams", 1024);
     if (!native->datagram_limit || native->datagram_limit > 65536)
         throw std::invalid_argument("maxPendingDatagrams must be 1..65536");
@@ -589,14 +592,14 @@ void Bridge(Native *state, libwt::EndpointConfig &config)
                 ++state->queued_datagrams;
             });
     };
-    config.on_close = [state](const libwt::SessionPtr &session)
+    config.on_close = [state](const libwt::SessionPtr &session, const libwt::SessionCloseInfo &info)
     {
         std::lock_guard<std::mutex> lock(state->mutex);
         auto found = state->sessions.find(session->Id());
         if (found == state->sessions.end())
             return;
         found->second.handle->closed = true;
-        state->events.emplace_back("close", session->Id(), found->second.handle);
+        state->events.emplace_back("close", session->Id(), found->second.handle).close = info;
         state->sessions.erase(found);
     };
     config.on_log = [state](const libwt::LogRecord &record)
@@ -886,6 +889,22 @@ napi_value Poll(napi_env env, napi_callback_info info)
                             Set(env, item, "code", code);
                         }
                     }
+                    if (event.close)
+                    {
+                        static constexpr const char *causes[] = {
+                            "local",           "peer",           "peer-stream-ended",
+                            "idle-timeout",    "connection-lost", "protocol-error",
+                            "endpoint-stopped"};
+                        auto close = Object(env);
+                        Set(env, close, "cause", String(env, causes[size_t(event.close->cause)]));
+                        napi_value code;
+                        Check(env, napi_create_uint32(env, event.close->code, &code));
+                        Set(env, close, "closeCode", code);
+                        Set(env, close, "reason", String(env, event.close->reason));
+                        if (event.close->transport_error)
+                            SetBig(env, close, "transportError", *event.close->transport_error);
+                        Set(env, item, "info", close);
+                    }
                     if (event.type == "datagram" || event.type == "stream-data")
                     {
                         napi_value buffer;
@@ -947,10 +966,12 @@ napi_value Close(napi_env env, napi_callback_info info)
     return Guard(env,
                  [&]
                  {
-                     auto args = Args(env, info, 1);
+                     auto args = Args(env, info, 3);
                      auto handle = UnwrapSession(env, args[0]);
+                     uint32_t code;
+                     Check(env, napi_get_value_uint32(env, args[1], &code));
                      if (!handle->closed)
-                         handle->session->Close();
+                         handle->session->Close(code, Text(env, args[2]));
                      return Undefined(env);
                  });
 }

@@ -79,7 +79,13 @@ void Endpoint::Close()
             active.push_back(entry.second);
     }
     for (auto &connection : active)
+    {
+        {
+            std::lock_guard<std::mutex> lock(connection->send_mutex);
+            connection->Cause(SessionCloseCause::EndpointStopped);
+        }
         connection->Shutdown(H3NoError);
+    }
     {
         std::unique_lock<std::mutex> lock(connections_mutex);
         connections_changed.wait(lock, [this] { return connections.empty(); });

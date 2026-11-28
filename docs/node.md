@@ -30,7 +30,7 @@ server.on('session', (session) => {
     const result = session.send(data);
     if (result !== 'accepted') console.error('Echo send rejected:', result);
   });
-  session.on('close', () => console.log('Closed', session.id));
+  session.on('close', (info) => console.log('Closed', session.id, info.cause, info.closeCode));
 });
 server.start();
 process.on('SIGINT', () => server.stop());
@@ -193,17 +193,17 @@ process.on('SIGINT', () => client.close());
 Instances are created by libwt; `new Session()` is unsupported. `Session` extends
 `EventEmitter` and has these properties and methods:
 
-| Member                                       | Meaning                                                                                                     |
-| -------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| `id: bigint`                                 | Read-only identity within the endpoint                                                                      |
-| `request: Request`                           | Read-only frozen metadata: `authority`, `path`, `origin`, `peerAddress` strings and `peerPort` number       |
-| `protocolVersion: string`                    | Negotiated WebTransport draft: `draft02`, `draft07` or `draft14`                                            |
-| `closed: boolean`                            | Native close state; can become true before the queued close event is delivered                              |
-| `send(data: Buffer): DatagramResult`         | Copies and queues a payload; accepts a Node `Buffer`                                                        |
-| `datagrams.maxDatagramSize: number`          | Largest payload `send()` accepts now; may change during the session, 0 when closed or datagrams unavailable |
-| `close(): void`                              | Initiates connection shutdown; harmless after close                                                         |
-| `statistics(): SessionStatistics`            | Native counters plus this session's `bridge_dropped_datagrams`                                              |
-| `transportStatistics(): TransportStatistics` | Live sample with an `available` flag                                                                        |
+| Member                                       | Meaning                                                                                                                                                                                   |
+| -------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `id: bigint`                                 | Read-only identity within the endpoint                                                                                                                                                    |
+| `request: Request`                           | Read-only frozen metadata: `authority`, `path`, `origin`, `peerAddress` strings and `peerPort` number                                                                                     |
+| `protocolVersion: string`                    | Negotiated WebTransport draft: `draft02`, `draft07` or `draft14`                                                                                                                          |
+| `closed: boolean`                            | Native close state; can become true before the queued close event is delivered                                                                                                            |
+| `send(data: Buffer): DatagramResult`         | Copies and queues a payload; accepts a Node `Buffer`                                                                                                                                      |
+| `datagrams.maxDatagramSize: number`          | Largest payload `send()` accepts now; may change during the session, 0 when closed or datagrams unavailable                                                                               |
+| `close({ closeCode?, reason? }): void`       | Sends CLOSE_WEBTRANSPORT_SESSION and FIN; harmless after close. `closeCode` is a uint32 (`RangeError` otherwise, default 0), `reason` a string (`TypeError` otherwise), cut to 1024 bytes |
+| `statistics(): SessionStatistics`            | Native counters plus this session's `bridge_dropped_datagrams`                                                                                                                            |
+| `transportStatistics(): TransportStatistics` | Live sample with an `available` flag                                                                                                                                                      |
 
 `send()` returns `'accepted'`, `'size'`, `'queue'`, `'state'`, or `'error'`, matching
 the [C++ send outcomes](api.md#session-operations). Invalid arguments throw.
@@ -213,7 +213,12 @@ bridge events, not this outgoing queue.
 Streams are opened with `openBidirectionalStream(): Stream | null` and
 `openUnidirectionalStream(): Stream | null` (`null` when the session is closed or MsQuic
 refuses). Session events are `'datagram'` with a copied `Buffer`, `'stream'` with a
-`Stream` for each stream the peer opens, and `'close'` with no arguments.
+`Stream` for each stream the peer opens, and `'close'` with `{ cause, closeCode, reason,
+transportError? }`. `cause` is `'local'`, `'peer'`, `'peer-stream-ended'`, `'idle-timeout'`,
+`'connection-lost'`, `'protocol-error'` or `'endpoint-stopped'` (see
+[session end](api.md#session-end)); `closeCode` and `reason` are meaningful for `'local'` and
+`'peer'`; `transportError` is a bigint for transport and protocol causes. The endpoint option
+`closeTimeoutMs` (default 1000) bounds the wait for the peer's FIN after `close()`.
 Retained sessions keep their metadata and counters after shutdown. Sends after
 close normally return `'state'`; transport samples report `available: false`.
 

@@ -8,9 +8,9 @@ const native = require(
 const sessionKey = Symbol('libwt session');
 const streamKey = Symbol('libwt stream');
 
-function errorCode(code) {
+function errorCode(code, name = 'code') {
   if (!Number.isInteger(code) || code < 0 || code > 0xffffffff)
-    throw new RangeError('code must be an unsigned 32-bit integer');
+    throw new RangeError(`${name} must be an unsigned 32-bit integer`);
   return code;
 }
 
@@ -74,8 +74,9 @@ class Session extends EventEmitter {
   send(data) {
     return native.send(this.#handle, data);
   }
-  close() {
-    native.close(this.#handle);
+  close({ closeCode = 0, reason = '' } = {}) {
+    if (typeof reason !== 'string') throw new TypeError('reason must be a string');
+    native.close(this.#handle, errorCode(closeCode, 'closeCode'), reason);
   }
   openBidirectionalStream() {
     return this.#open(this.#handle, true);
@@ -177,7 +178,7 @@ class Endpoint extends EventEmitter {
             else if (event.type === 'close') {
               this.#sessions.delete(event.id);
               this.#events.splice(this.#eventIndex, 0, { type: 'server-close', session });
-              session.emit('close');
+              session.emit('close', event.info);
             }
           }
         }

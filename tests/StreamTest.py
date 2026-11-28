@@ -34,6 +34,8 @@ APP_ERROR_BASE = 0x52E4A40FA8DB
 SESSION_GONE = 0x170D7B68
 REQUEST_REJECTED = 0x10B
 CLOSE_CAPSULE = b"\x80\x00\x28\x43\x04\x00\x00\x00\x00"
+# The same capsule the server sends for Session::Close(): a DATA frame (type 0, length 7).
+CLOSE_CAPSULE_FRAME = b"\x00\x07\x68\x43\x04\x00\x00\x00\x00"
 
 
 def mapped(code):
@@ -454,12 +456,9 @@ async def case_session_close(fx, by_capsule):
             for s in (bidi, uni, server_bidi, server_uni)
         )
         assert last_closed < fx.index("ON_CLOSE", session=sid)
-        if by_capsule:
-            await until(lambda: session in client.fin, "CONNECT stream FIN")
-        else:
-            # Session::Close shuts the connection down (one session per connection).
-            await until(lambda: client.terminated is not None, "connection termination")
-            assert client.terminated.error_code == 0x100, client.terminated
+        await until(lambda: session in client.fin, "CONNECT stream FIN")
+        if not by_capsule:
+            assert CLOSE_CAPSULE_FRAME in client.raw[session], client.raw[session]
     kind = "client CLOSE capsule" if by_capsule else "Session::Close"
     print(f"PASS {kind}: Closed delivered to every stream before on_close, sends return State")
 

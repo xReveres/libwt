@@ -20,7 +20,10 @@
       const transport = new WebTransport(`https://127.0.0.1:${port}/echo`, {
         serverCertificateHashes: [{ algorithm: 'sha-256', value: hash }],
       });
-      transport.closed.catch(() => {});
+      transport.closed.then(
+        (info) => console.log('closed', info.closeCode, info.reason),
+        (error) => console.log('closed with error', error.closeCode, error.reason),
+      );
       await transport.ready;
       return transport;
     };

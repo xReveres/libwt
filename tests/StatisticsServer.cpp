@@ -146,7 +146,7 @@ int main(int argc, char **argv)
                     std::abort();
             });
     };
-    config.on_close = [&](const auto &) { ++close_count; };
+    config.on_close = [&](const auto &, const auto &) { ++close_count; };
     if (missing_request_handler)
         config.on_request = {};
     libwt::Server server(config);

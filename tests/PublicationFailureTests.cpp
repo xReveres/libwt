@@ -33,7 +33,7 @@ struct ServerTestAccess
             return true;
         };
         config.on_session = [&](const SessionPtr &) { ++sessions; };
-        config.on_close = [&](const SessionPtr &) { ++closes; };
+        config.on_close = [&](const SessionPtr &, const SessionCloseInfo &) { ++closes; };
         Server::Impl owner(std::move(config));
         QUIC_API_TABLE api{};
         api.StreamSend = FailResponseSend;

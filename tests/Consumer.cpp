@@ -15,7 +15,7 @@ int main()
         session->SetDatagramHandler([](libwt::Session &active, const uint8_t *data, size_t size)
                                     { active.SendDatagram(data, size); });
     };
-    config.on_close = [](const libwt::SessionPtr &) {};
+    config.on_close = [](const libwt::SessionPtr &, const libwt::SessionCloseInfo &) {};
     config.on_log = [](const libwt::LogRecord &) {};
     libwt::Server server(config);
     return server.GetStatistics().connections_accepted == 0 ? 0 : 1;

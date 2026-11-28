@@ -57,9 +57,14 @@ TransportStatistics Session::GetTransportStatistics() const
 {
     return impl_->transport();
 }
-void Session::Close()
+void Session::Close(uint32_t code, std::string_view reason)
 {
-    impl_->close();
+    impl_->close(code, std::string(reason));
+}
+std::optional<SessionCloseInfo> Session::GetCloseInfo() const
+{
+    std::lock_guard<std::mutex> lock(impl_->handler_mutex);
+    return impl_->close_info;
 }
 
 bool detail::Endpoint::Connection::ShutdownLocked(uint64_t error)
@@ -70,6 +75,7 @@ bool detail::Endpoint::Connection::ShutdownLocked(uint64_t error)
         if (error != H3NoError)
         {
             ++owner.counters->protocol_errors;
+            Cause(SessionCloseCause::ProtocolError, 0, {}, error);
         }
         owner.api->ConnectionShutdown(handle, QUIC_CONNECTION_SHUTDOWN_FLAG_NONE, error);
         return error != H3NoError;
@@ -91,11 +97,37 @@ void detail::Endpoint::Connection::Shutdown(uint64_t error)
         owner.Log(LogLevel::Error, "Connection closed with HTTP/3 error code", session_id, error);
 }
 
-void detail::Endpoint::Connection::CloseSession(uint64_t id)
+void detail::Endpoint::Connection::CloseSession(uint64_t id, uint32_t code, std::string reason)
 {
-    std::lock_guard<std::mutex> lock(send_mutex);
-    if (session_active && session && session->Id() == id)
-        ShutdownLocked(H3NoError);
+    if (const auto kept = Utf8Prefix(reason, MaxCloseReasonBytes); kept < reason.size())
+    {
+        if (kept == Utf8Prefix(reason))
+            owner.Log(LogLevel::Warning, "close reason cut to 1024 bytes", id);
+        else
+            owner.Log(LogLevel::Warning, "close reason is not valid UTF-8; cut", id);
+        reason.resize(kept);
+    }
+    std::shared_ptr<Stream> connect;
+    {
+        std::lock_guard<std::mutex> lock(send_mutex);
+        if (!handle || closing || !session_active || !session || session->Id() != id)
+            return;
+        for (auto &candidate : StreamSnapshot())
+            if (candidate->session_stream && candidate->handle)
+                connect = candidate;
+        if (!connect)
+            return;
+        // New sends, streams and datagrams fail from now on; FinishSession runs when the
+        // peer ends the CONNECT stream. The idle timeout then bounds the wait for that FIN.
+        session_active = false;
+        Cause(SessionCloseCause::LocalClose, code, reason);
+        QUIC_SETTINGS settings{};
+        settings.IdleTimeoutMs = std::max(1u, owner.Config().close_timeout_ms);
+        settings.IsSet.IdleTimeoutMs = TRUE;
+        owner.api->SetParam(handle, QUIC_PARAM_CONN_SETTINGS, sizeof(settings), &settings);
+        connect->fin_sent = true;
+    }
+    Send(*connect, CloseCapsule(code, reason), QUIC_SEND_FLAG_FIN);
 }
 
 TransportStatistics detail::Endpoint::Connection::GetTransportStatistics(uint64_t id)
@@ -205,12 +237,17 @@ bool detail::Endpoint::Connection::Send(Stream &stream, Bytes bytes, QUIC_SEND_F
     return true;
 }
 
-void detail::Endpoint::Connection::FinishSession()
+void detail::Endpoint::Connection::FinishSession(std::optional<SessionCloseInfo> cause)
 {
     SessionPtr ended;
     bool published = false;
+    SessionCloseInfo info;
     {
         std::lock_guard<std::mutex> lock(send_mutex);
+        if (cause)
+            Cause(cause->cause, cause->code, std::move(cause->reason), cause->transport_error);
+        if (close_info)
+            info = *close_info;
         session_active = false;
         ended = std::move(session);
         published = std::exchange(session_published, false);
@@ -222,6 +259,7 @@ void detail::Endpoint::Connection::FinishSession()
         {
             std::lock_guard<std::mutex> lock(ended->impl_->handler_mutex);
             ended->impl_->closed = true;
+            ended->impl_->close_info = info;
             previous = std::move(ended->impl_->datagram_handler);
             previous_streams = std::move(ended->impl_->stream_handler);
         }
@@ -239,7 +277,7 @@ void detail::Endpoint::Connection::FinishSession()
     {
         try
         {
-            owner.Config().on_close(ended);
+            owner.Config().on_close(ended, info);
         }
         catch (...)
         {
@@ -247,6 +285,8 @@ void detail::Endpoint::Connection::FinishSession()
             owner.Log(LogLevel::Error, "on_close callback threw", ended->Id());
         }
     }
+    if (ended && info.cause == SessionCloseCause::LocalClose)
+        Shutdown(H3NoError); // The CLOSE capsule has been answered (or the wait is over).
 }
 
 bool detail::Endpoint::Connection::StartControl()
@@ -298,10 +338,10 @@ SessionPtr detail::Endpoint::Connection::NewSession(Request incoming)
         auto connection = weak.lock();
         return connection ? connection->OpenStream(id, bidirectional) : StreamPtr{};
     };
-    state->close = [weak, id]
+    state->close = [weak, id](uint32_t code, std::string reason)
     {
         if (auto connection = weak.lock())
-            connection->CloseSession(id);
+            connection->CloseSession(id, code, std::move(reason));
     };
     return SessionPtr(new Session(std::move(state)));
 }
@@ -398,7 +438,7 @@ QUIC_STATUS detail::Endpoint::Connection::OnStream(Stream &stream, QUIC_STREAM_E
             if (client && stream.local && !stream.session_stream)
                 Fail("CONNECT stream ended without a 2xx response");
             if (stream.session_stream)
-                FinishSession();
+                FinishSession(SessionCloseInfo{SessionCloseCause::PeerStreamEnded, 0, {}, {}});
             if (!stream.input.empty() || !stream.capsules.empty())
                 Shutdown(H3FrameError);
             owner.api->StreamShutdown(stream.handle, QUIC_STREAM_SHUTDOWN_FLAG_ABORT, H3NoError);
@@ -871,6 +911,14 @@ QUIC_STATUS detail::Endpoint::Connection::OnEvent(QUIC_CONNECTION_EVENT &event)
     {
         std::lock_guard<std::mutex> lock(send_mutex);
         closing = true;
+        if (event.Type == QUIC_CONNECTION_EVENT_SHUTDOWN_INITIATED_BY_PEER)
+            Cause(SessionCloseCause::ConnectionLost, 0, {},
+                  event.SHUTDOWN_INITIATED_BY_PEER.ErrorCode);
+        else if (event.SHUTDOWN_INITIATED_BY_TRANSPORT.Status == QUIC_STATUS_CONNECTION_IDLE)
+            Cause(SessionCloseCause::IdleTimeout);
+        else
+            Cause(SessionCloseCause::ConnectionLost, 0, {},
+                  static_cast<uint64_t>(event.SHUTDOWN_INITIATED_BY_TRANSPORT.Status));
         if (failure.empty())
             failure = event.Type == QUIC_CONNECTION_EVENT_SHUTDOWN_INITIATED_BY_PEER
                           ? "closed by the server with error code " +

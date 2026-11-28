@@ -285,5 +285,45 @@ int main()
     for (uint64_t setting : {EnableWebTransportDraft02Setting, WebTransportMaxSessionsDraft07Setting,
                              WebTransportMaxSessionsDraft14Setting})
         REQUIRE(has_setting(Settings(true), setting) && has_setting(Settings(false), setting));
+    // CLOSE_WEBTRANSPORT_SESSION: DATA frame, capsule type, length, 4-byte code, reason.
+    auto round_trip = [](uint32_t code, const std::string &reason)
+    {
+        const auto frame = CloseCapsule(code, reason);
+        size_t offset = 0;
+        uint64_t type, length;
+        REQUIRE(ReadVarInt(frame.data(), frame.size(), offset, type) && type == DataFrame);
+        REQUIRE(ReadVarInt(frame.data(), frame.size(), offset, length) &&
+                length == frame.size() - offset);
+        REQUIRE(ReadVarInt(frame.data(), frame.size(), offset, type) &&
+                type == CloseWebTransportSessionCapsule);
+        REQUIRE(ReadVarInt(frame.data(), frame.size(), offset, length) &&
+                length == frame.size() - offset && length >= MinCloseCapsuleBytes &&
+                length <= MaxCloseCapsuleBytes);
+        return ParseCloseCapsule(frame.data() + offset, length);
+    };
+    for (uint32_t code : {0u, 7u, 0xffffffffu})
+    {
+        const auto info = round_trip(code, "");
+        REQUIRE(info.cause == libwt::SessionCloseCause::PeerClose && info.code == code &&
+                info.reason.empty());
+    }
+    REQUIRE(CloseCapsule(0x01020304, "ab") ==
+            (Bytes{0, 9, 0x68, 0x43, 6, 1, 2, 3, 4, 'a', 'b'}));
+    REQUIRE(round_trip(1, "bye").reason == "bye");
+    REQUIRE(round_trip(1, std::string(1024, 'x')).reason.size() == 1024);
+    REQUIRE(round_trip(1, std::string(1025, 'x')).reason == std::string(1024, 'x'));
+    // 511 two-byte characters fill 1022 bytes; the next one would cross byte 1024.
+    std::string wide;
+    for (int i = 0; i < 513; ++i)
+        wide += "\xc3\xa9";
+    REQUIRE(round_trip(1, wide).reason == wide.substr(0, 1024));
+    // A 4-byte character straddling the limit is dropped whole.
+    const std::string straddle = std::string(1022, 'x') + "\xf0\x9f\x98\x80";
+    REQUIRE(round_trip(1, straddle).reason == std::string(1022, 'x'));
+    REQUIRE(round_trip(1, std::string(1020, 'x') + "\xf0\x9f\x98\x80").reason.size() == 1024);
+    // Invalid UTF-8 (stray continuation, overlong, surrogate, truncated) is cut off.
+    for (const char *bad : {"\x80", "\xc0\x80", "\xed\xa0\x80", "\xe2\x82", "\xf5\x80\x80\x80"})
+        REQUIRE(round_trip(1, std::string("ok") + bad + "tail").reason == "ok");
+    REQUIRE(Utf8Prefix("\xe2\x82\xac") == 3 && Utf8Prefix("\xe2\x82\xac", 2) == 0);
     std::cout << "libwt protocol tests passed\n";
 }

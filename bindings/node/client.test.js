@@ -236,6 +236,51 @@ test('server session.close() reaches the client', async (t) => {
   assert.equal(closed, cs);
 });
 
+test('close({ closeCode, reason }) reaches the peer in both directions', async (t) => {
+  for (const [closer, other] of [
+    ['cs', 'ss'],
+    ['ss', 'cs'],
+  ]) {
+    const sessions = await connected(t);
+    const local = once(sessions[closer], 'close');
+    const peer = once(sessions[other], 'close');
+    sessions[closer].close({ closeCode: 7, reason: 'bye' });
+    assert.deepEqual(await local, { cause: 'local', closeCode: 7, reason: 'bye' });
+    assert.deepEqual(await peer, { cause: 'peer', closeCode: 7, reason: 'bye' });
+  }
+});
+
+test('close() without options reports code 0 and an empty reason', async (t) => {
+  const { cs, ss } = await connected(t);
+  const peer = once(ss, 'close');
+  cs.close();
+  assert.deepEqual(await peer, { cause: 'peer', closeCode: 0, reason: '' });
+});
+
+test('close info reports idle timeout and the stopped endpoint', async (t) => {
+  const { server, port } = await startServer(t, { idleTimeoutMs: 500 });
+  const client = makeClient(t, port, { idleTimeoutMs: 500 });
+  const ssP = once(server, 'session');
+  const csP = once(client, 'session');
+  client.connect();
+  const [cs, ss] = await Promise.all([csP, ssP]);
+  const [clientInfo, serverInfo] = await Promise.all([once(cs, 'close'), once(ss, 'close')]);
+  assert.equal(clientInfo.cause, 'idle-timeout');
+  assert.equal(serverInfo.cause, 'idle-timeout');
+  const stopped = await connected(t);
+  const info = once(stopped.ss, 'close');
+  stopped.server.stop();
+  assert.equal((await info).cause, 'endpoint-stopped');
+});
+
+test('close() validates its arguments', async (t) => {
+  const { cs } = await connected(t);
+  for (const closeCode of [-1, 2 ** 32, 1.5, '7'])
+    assert.throws(() => cs.close({ closeCode }), RangeError);
+  for (const reason of [1, null, {}]) assert.throws(() => cs.close({ reason }), TypeError);
+  assert.equal(cs.closed, false);
+});
+
 test('path mismatch fails with 403', async (t) => {
   const { port } = await startServer(t);
   const client = makeClient(t, port, { url: `https://127.0.0.1:${port}/nope` });

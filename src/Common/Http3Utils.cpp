@@ -178,6 +178,58 @@ bool Http3ToWebTransportError(uint64_t code, uint32_t &result)
     return true;
 }
 
+size_t Utf8Prefix(std::string_view text, size_t limit)
+{
+    size_t offset = 0;
+    while (offset < text.size())
+    {
+        const auto lead = static_cast<uint8_t>(text[offset]);
+        const size_t length = lead < 0x80 ? 1 : lead >= 0xc2 && lead < 0xe0 ? 2
+                              : lead >= 0xe0 && lead < 0xf0                 ? 3
+                              : lead >= 0xf0 && lead < 0xf5                 ? 4
+                                                                            : 0;
+        if (!length || length > text.size() - offset || length > limit - offset)
+            break;
+        uint32_t point = length == 1 ? lead : lead & (0x7f >> length);
+        for (size_t i = 1; i < length; ++i)
+        {
+            const auto next = static_cast<uint8_t>(text[offset + i]);
+            if ((next & 0xc0) != 0x80)
+                return offset;
+            point = point << 6 | (next & 0x3f);
+        }
+        if ((length == 3 && point < 0x800) || (length == 4 && point < 0x10000) ||
+            point > 0x10ffff || (point >= 0xd800 && point < 0xe000))
+            break;
+        offset += length;
+    }
+    return offset;
+}
+
+Bytes CloseCapsule(uint32_t code, std::string_view reason)
+{
+    reason = reason.substr(0, Utf8Prefix(reason, MaxCloseReasonBytes));
+    Bytes capsule;
+    WriteVarInt(capsule, CloseWebTransportSessionCapsule);
+    WriteVarInt(capsule, MinCloseCapsuleBytes + reason.size());
+    for (int shift = 24; shift >= 0; shift -= 8)
+        capsule.push_back(static_cast<uint8_t>(code >> shift));
+    capsule.insert(capsule.end(), reason.begin(), reason.end());
+    return Frame(DataFrame, capsule);
+}
+
+SessionCloseInfo ParseCloseCapsule(const uint8_t *data, size_t size)
+{
+    SessionCloseInfo info;
+    info.cause = SessionCloseCause::PeerClose;
+    for (size_t i = 0; i < MinCloseCapsuleBytes; ++i)
+        info.code = info.code << 8 | data[i];
+    const std::string_view reason(reinterpret_cast<const char *>(data) + MinCloseCapsuleBytes,
+                                  size - MinCloseCapsuleBytes);
+    info.reason = reason.substr(0, Utf8Prefix(reason));
+    return info;
+}
+
 bool ParseSettings(const uint8_t *data, size_t size, PeerSettings &settings)
 {
     std::unordered_set<uint64_t> seen;

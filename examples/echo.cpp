@@ -75,7 +75,7 @@ int main(int argc, char **argv)
                     });
             });
     };
-    config.on_close = [](const auto &) { std::cout << "CLOSED\n" << std::flush; };
+    config.on_close = [](const auto &, const auto &) { std::cout << "CLOSED\n" << std::flush; };
     libwt::Server server(config);
     std::string error;
     if (!server.Start(error))
