@@ -70,14 +70,18 @@ bool Endpoint::Open(std::string &error)
     return true;
 }
 
-void Endpoint::Close()
+std::vector<std::shared_ptr<Endpoint::Connection>> Endpoint::Snapshot()
 {
     std::vector<std::shared_ptr<Connection>> active;
-    {
-        std::lock_guard<std::mutex> lock(connections_mutex);
-        for (auto &entry : connections)
-            active.push_back(entry.second);
-    }
+    std::lock_guard<std::mutex> lock(connections_mutex);
+    for (auto &entry : connections)
+        active.push_back(entry.second);
+    return active;
+}
+
+void Endpoint::Close()
+{
+    auto active = Snapshot();
     for (auto &connection : active)
     {
         {

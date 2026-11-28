@@ -106,6 +106,10 @@ struct PeerSettings
 size_t Utf8Prefix(std::string_view text, size_t limit = SIZE_MAX);
 // DATA frame holding a CLOSE_WEBTRANSPORT_SESSION capsule; reason is cut like Utf8Prefix.
 Bytes CloseCapsule(uint32_t code, std::string_view reason);
+// GOAWAY frame carrying id.
+Bytes Goaway(uint64_t id);
+// DATA frame holding an empty DRAIN_WEBTRANSPORT_SESSION capsule.
+Bytes DrainCapsule();
 // Capsule value (code, reason) from a peer; a reason that is not valid UTF-8 is cut.
 SessionCloseInfo ParseCloseCapsule(const uint8_t *data, size_t size);
 bool ParseSettings(const uint8_t *data, size_t size, PeerSettings &settings);

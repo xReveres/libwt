@@ -98,9 +98,24 @@ and optional `session_id`. No default logger writes messages for the application
 | --------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
 | `bool Start(std::string &error)`                                                              | Starts listening; returns false with an error message on failure. Repeated start while running succeeds. |
 | `void Stop()`                                                                                 | Stops admission and waits for connection shutdown and callbacks. Repeated calls are harmless.            |
+| `void Shutdown(uint32_t timeout_ms, uint32_t code = 0, std::string_view reason = {})`         | Graceful `Stop()`; see [graceful shutdown](#graceful-shutdown).                                          |
 | `ServerStatistics GetStatistics() const`                                                      | Returns a race-free snapshot of server counters.                                                         |
 | `bool ReloadCertificate(const std::string &cert, const std::string &key, std::string &error)` | Loads replacement credentials transactionally for new connections. Requires a running server.            |
 | Destructor                                                                                    | Calls `Stop()`.                                                                                          |
+
+#### Graceful shutdown
+
+`Shutdown(timeout_ms, code, reason)` blocks like `Stop()` and is meant for rolling restarts.
+It stops the listener, then sends HTTP/3 GOAWAY on every connection (carrying the ID of the
+first CONNECT stream the server will not process: the session's plus 4, or 0 without a
+session) and DRAIN_WEBTRANSPORT_SESSION on every session. A CONNECT arriving afterwards is
+reset with `H3_REQUEST_REJECTED`, and new connections are refused. It waits up to
+`timeout_ms` for the connections to end; a well-behaved peer reacts to the drain by closing
+its session. Sessions still open then get `Close(code, reason)` (locally `EndpointStopped`
+with that code and reason, the peer sees `PeerClose`), the server waits up to
+`close_timeout_ms` for the peers' FINs, and finally behaves like `Stop()`. A client that
+receives GOAWAY with an ID at or below its CONNECT stream before the 200 response fails with
+"server is going away".
 
 On successful start or reload, `error` is cleared. A failed reload preserves the
 previous credentials. Existing sessions remain open after a successful reload.
@@ -136,21 +151,24 @@ request that was sent, with the server's host and port.
 
 Session operations apply to server and client sessions alike.
 
-| Method                                                          | Behavior                                                                                |
-| --------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
-| `bool SendDatagram(const void *data, size_t size)`              | Convenience wrapper: true only for `Accepted`.                                          |
-| `DatagramResult TrySendDatagram(const void *data, size_t size)` | Copies and queues a payload or returns an immediate rejection reason.                   |
-| `void Close(uint32_t code = 0, std::string_view reason = {})`   | Sends the CLOSE capsule and FIN; asynchronous, see [session end](#session-end).         |
-| `std::optional<SessionCloseInfo> GetCloseInfo() const`          | `nullopt` until `on_close` is called, then the same info.                               |
-| `uint64_t Id() const`                                           | Session identifier assigned by its server; distinct from the QUIC stream ID.            |
-| `const Request &GetRequest() const`                             | Immutable metadata valid while the session object remains alive.                        |
-| `ProtocolVersion GetProtocolVersion() const`                    | `Draft02`, `Draft07` or `Draft14`: the newest draft the peer advertised.                |
-| `void SetDatagramHandler(DatagramHandler handler)`              | Replaces the receive handler; an empty handler disables application delivery.           |
-| `void SetStreamHandler(StreamHandler handler)`                  | Receives client-opened streams; without one they are rejected. See [streams](#streams). |
-| `StreamPtr OpenBidirectionalStream()`                           | Opens a server stream; `nullptr` if the session is closed.                              |
-| `StreamPtr OpenUnidirectionalStream()`                          | Opens a send-only server stream; `nullptr` if the session is closed.                    |
-| `SessionStatistics GetStatistics() const`                       | Session counters retained after close.                                                  |
-| `TransportStatistics GetTransportStatistics() const`            | Live transport sample, or `available=false` when unavailable.                           |
+| Method                                                          | Behavior                                                                                       |
+| --------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| `bool SendDatagram(const void *data, size_t size)`              | Convenience wrapper: true only for `Accepted`.                                                 |
+| `DatagramResult TrySendDatagram(const void *data, size_t size)` | Copies and queues a payload or returns an immediate rejection reason.                          |
+| `void Close(uint32_t code = 0, std::string_view reason = {})`   | Sends the CLOSE capsule and FIN; asynchronous, see [session end](#session-end).                |
+| `std::optional<SessionCloseInfo> GetCloseInfo() const`          | `nullopt` until `on_close` is called, then the same info.                                      |
+| `void Drain()`                                                  | Sends DRAIN_WEBTRANSPORT_SESSION: asks the peer to end the session; the session stays open.    |
+| `bool IsDraining() const`                                       | True once the peer's DRAIN or GOAWAY arrived.                                                  |
+| `void SetDrainHandler(DrainHandler handler)`                    | `void(Session&)`, called once when the peer's DRAIN or GOAWAY arrives. Set it in `on_session`. |
+| `uint64_t Id() const`                                           | Session identifier assigned by its server; distinct from the QUIC stream ID.                   |
+| `const Request &GetRequest() const`                             | Immutable metadata valid while the session object remains alive.                               |
+| `ProtocolVersion GetProtocolVersion() const`                    | `Draft02`, `Draft07` or `Draft14`: the newest draft the peer advertised.                       |
+| `void SetDatagramHandler(DatagramHandler handler)`              | Replaces the receive handler; an empty handler disables application delivery.                  |
+| `void SetStreamHandler(StreamHandler handler)`                  | Receives client-opened streams; without one they are rejected. See [streams](#streams).        |
+| `StreamPtr OpenBidirectionalStream()`                           | Opens a server stream; `nullptr` if the session is closed.                                     |
+| `StreamPtr OpenUnidirectionalStream()`                          | Opens a send-only server stream; `nullptr` if the session is closed.                           |
+| `SessionStatistics GetStatistics() const`                       | Session counters retained after close.                                                         |
+| `TransportStatistics GetTransportStatistics() const`            | Live transport sample, or `available=false` when unavailable.                                  |
 
 `DatagramHandler` is `void(Session&, const uint8_t*, size_t)`. Receive memory is
 borrowed for that invocation only; copy it if another thread or later operation
@@ -272,15 +290,15 @@ codes `0x52e4a40fa8db + n + n/0x1e`. `StreamEvent::error_code` is set for `Reset
 `on_close` receives a `SessionCloseInfo` with the first cause that ended the session
 (a later one never replaces it):
 
-| `cause`           | Meaning                                                  | `code` / `reason` | `transport_error`   |
-| ----------------- | -------------------------------------------------------- | ----------------- | ------------------- |
-| `LocalClose`      | `Session::Close()` on this side                          | As passed         |                     |
-| `PeerClose`       | CLOSE_WEBTRANSPORT_SESSION capsule from the peer         | From the capsule  |                     |
-| `PeerStreamEnded` | Peer ended the CONNECT stream without a capsule          | 0 / empty         |                     |
-| `IdleTimeout`     | `idle_timeout_ms` elapsed                                | 0 / empty         |                     |
-| `ConnectionLost`  | Transport failure or the peer closed the QUIC connection | 0 / empty         | QUIC status or code |
-| `ProtocolError`   | HTTP/3 or WebTransport violation detected locally        | 0 / empty         | HTTP/3 error code   |
-| `EndpointStopped` | `Server::Stop()` / `Client::Close()`                     | 0 / empty         |                     |
+| `cause`           | Meaning                                                       | `code` / `reason`                           | `transport_error`   |
+| ----------------- | ------------------------------------------------------------- | ------------------------------------------- | ------------------- |
+| `LocalClose`      | `Session::Close()` on this side                               | As passed                                   |                     |
+| `PeerClose`       | CLOSE_WEBTRANSPORT_SESSION capsule from the peer              | From the capsule                            |                     |
+| `PeerStreamEnded` | Peer ended the CONNECT stream without a capsule               | 0 / empty                                   |                     |
+| `IdleTimeout`     | `idle_timeout_ms` elapsed                                     | 0 / empty                                   |                     |
+| `ConnectionLost`  | Transport failure or the peer closed the QUIC connection      | 0 / empty                                   | QUIC status or code |
+| `ProtocolError`   | HTTP/3 or WebTransport violation detected locally             | 0 / empty                                   | HTTP/3 error code   |
+| `EndpointStopped` | `Server::Stop()` / `Client::Close()`, or `Shutdown()` timeout | 0 / empty (`Shutdown`: its code and reason) |                     |
 
 `Close(code, reason)` sends the capsule (type `0x2843`, 4-byte big-endian code, UTF-8 reason)
 in a DATA frame on the CONNECT stream with FIN; browsers report it as `closeCode`/`reason`

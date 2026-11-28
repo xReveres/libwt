@@ -309,6 +309,9 @@ int main()
     }
     REQUIRE(CloseCapsule(0x01020304, "ab") ==
             (Bytes{0, 9, 0x68, 0x43, 6, 1, 2, 3, 4, 'a', 'b'}));
+    REQUIRE(Goaway(4) == (Bytes{7, 1, 4}));
+    REQUIRE(Goaway(0x1234) == (Bytes{7, 2, 0x52, 0x34}));
+    REQUIRE(DrainCapsule() == (Bytes{0, 5, 0x80, 0, 0x78, 0xae, 0}));
     REQUIRE(round_trip(1, "bye").reason == "bye");
     REQUIRE(round_trip(1, std::string(1024, 'x')).reason.size() == 1024);
     REQUIRE(round_trip(1, std::string(1025, 'x')).reason == std::string(1024, 'x'));

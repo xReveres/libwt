@@ -631,6 +631,17 @@ void Bridge(Native *state, libwt::EndpointConfig &config)
                 }
                 RegisterStream(state, stream, session_id, true);
             });
+        session->SetDrainHandler(
+            [state](libwt::Session &owner)
+            {
+                WakeOnExit wake{state};
+                std::lock_guard<std::mutex> lock(state->mutex);
+                if (auto found = state->sessions.find(owner.Id()); found != state->sessions.end())
+                {
+                    state->events.emplace_back("draining", owner.Id(), found->second.handle);
+                    wake.armed = true;
+                }
+            });
         session->SetDatagramHandler(
             [state, id = session->Id()](libwt::Session &, const uint8_t *data, size_t size)
             {
@@ -911,6 +922,23 @@ napi_value Stop(napi_env env, napi_callback_info info)
                      return Undefined(env);
                  });
 }
+napi_value Shutdown(napi_env env, napi_callback_info info)
+{
+    return Guard(env,
+                 [&]
+                 {
+                     auto args = Args(env, info, 4);
+                     auto *state = Unwrap(env, args[0]);
+                     if (!state->server)
+                         throw std::runtime_error("Not a server");
+                     uint32_t timeout, code;
+                     Check(env, napi_get_value_uint32(env, args[1], &timeout));
+                     Check(env, napi_get_value_uint32(env, args[2], &code));
+                     state->server->Shutdown(timeout, code, Text(env, args[3]));
+                     state->Stop();
+                     return Undefined(env);
+                 });
+}
 napi_value Reload(napi_env env, napi_callback_info info)
 {
     return Guard(
@@ -1088,6 +1116,15 @@ napi_value Close(napi_env env, napi_callback_info info)
                      return Undefined(env);
                  });
 }
+napi_value Drain(napi_env env, napi_callback_info info)
+{
+    return Guard(env,
+                 [&]
+                 {
+                     UnwrapSession(env, Args(env, info, 1)[0])->session->Drain();
+                     return Undefined(env);
+                 });
+}
 napi_value OpenStream(napi_env env, napi_callback_info info)
 {
     return Guard(env,
@@ -1233,6 +1270,8 @@ napi_value Init(napi_env env, napi_value exports)
         {"connect", nullptr, Connect, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"start", nullptr, Start, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"stop", nullptr, Stop, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"shutdown", nullptr, Shutdown, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"drain", nullptr, Drain, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"reload", nullptr, Reload, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"ref", nullptr, Ref, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"poll", nullptr, Poll, nullptr, nullptr, nullptr, napi_default, nullptr},

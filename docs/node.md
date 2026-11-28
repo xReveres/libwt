@@ -80,14 +80,15 @@ resolution. No other libwt runtime environment variables are read by the binding
 
 `Server` extends `EventEmitter`.
 
-| Method                               | Behavior                                                                                                                              |
-| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------- |
-| `start(): void`                      | Starts the native server; events wake the event loop, no timer. Repeated calls while running are harmless. Throws on startup failure. |
-| `stop(): void`                       | Waits for native shutdown, then polls remaining events. May be called repeatedly.                                                     |
-| `ref(): this` / `unref(): this`      | Whether a started server keeps the process alive (default: yes).                                                                      |
-| `poll(): void`                       | Drains pending events synchronously. Also useful after failed startup, when nothing was started.                                      |
-| `reloadCertificate(cert, key): void` | Transactional rotation; throws on failure. Existing sessions remain open.                                                             |
-| `statistics(): ServerStatistics`     | Native totals plus `bridge_dropped_datagrams` and `bridge_dropped_logs`.                                                              |
+| Method                                              | Behavior                                                                                                                                                                                                   |
+| --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `start(): void`                                     | Starts the native server; events wake the event loop, no timer. Repeated calls while running are harmless. Throws on startup failure.                                                                      |
+| `stop(): void`                                      | Waits for native shutdown, then polls remaining events. May be called repeatedly.                                                                                                                          |
+| `shutdown({ timeout?, closeCode?, reason? }): void` | Blocks like `stop()`: GOAWAY and DRAIN to every session, waits up to `timeout` ms (default 0), closes the rest with `closeCode`/`reason`, then stops. A client in the same process cannot react meanwhile. |
+| `ref(): this` / `unref(): this`                     | Whether a started server keeps the process alive (default: yes).                                                                                                                                           |
+| `poll(): void`                                      | Drains pending events synchronously. Also useful after failed startup, when nothing was started.                                                                                                           |
+| `reloadCertificate(cert, key): void`                | Transactional rotation; throws on failure. Existing sessions remain open.                                                                                                                                  |
+| `statistics(): ServerStatistics`                    | Native totals plus `bridge_dropped_datagrams` and `bridge_dropped_logs`.                                                                                                                                   |
 
 | Event       | Argument                         | When emitted                                                  |
 | ----------- | -------------------------------- | ------------------------------------------------------------- |
@@ -203,6 +204,8 @@ Instances are created by libwt; `new Session()` is unsupported. `Session` extend
 | `send(data: Buffer): DatagramResult`         | Copies and queues a payload; accepts a Node `Buffer`                                                                                                                                      |
 | `datagrams.maxDatagramSize: number`          | Largest payload `send()` accepts now; may change during the session, 0 when closed or datagrams unavailable                                                                               |
 | `close({ closeCode?, reason? }): void`       | Sends CLOSE_WEBTRANSPORT_SESSION and FIN; harmless after close. `closeCode` is a uint32 (`RangeError` otherwise, default 0), `reason` a string (`TypeError` otherwise), cut to 1024 bytes |
+| `drain(): void`                              | Sends DRAIN_WEBTRANSPORT_SESSION: asks the peer to end the session; the session stays open                                                                                                |
+| `draining: boolean`                          | True once the peer's DRAIN or GOAWAY was delivered as `'draining'`                                                                                                                        |
 | `statistics(): SessionStatistics`            | Native counters plus this session's `bridge_dropped_datagrams`                                                                                                                            |
 | `transportStatistics(): TransportStatistics` | Live sample with an `available` flag                                                                                                                                                      |
 
@@ -214,7 +217,8 @@ bridge events, not this outgoing queue.
 Streams are opened with `openBidirectionalStream(): Stream | null` and
 `openUnidirectionalStream(): Stream | null` (`null` when the session is closed or MsQuic
 refuses). Session events are `'datagram'` with a copied `Buffer`, `'stream'` with a
-`Stream` for each stream the peer opens, and `'close'` with `{ cause, closeCode, reason,
+`Stream` for each stream the peer opens, `'draining'` (once, when the peer sent DRAIN or
+GOAWAY; close the session when ready), and `'close'` with `{ cause, closeCode, reason,
 transportError? }`. `cause` is `'local'`, `'peer'`, `'peer-stream-ended'`, `'idle-timeout'`,
 `'connection-lost'`, `'protocol-error'` or `'endpoint-stopped'` (see
 [session end](api.md#session-end)); `closeCode` and `reason` are meaningful for `'local'` and

@@ -20,5 +20,6 @@ struct Server::Impl : detail::Endpoint
     HQUIC CreateConfiguration(const std::string &cert, const std::string &key, std::string &error);
     static QUIC_STATUS QUIC_API ListenerCallback(HQUIC, void *context, QUIC_LISTENER_EVENT *event);
     void Stop();
+    void Shutdown(uint32_t timeout_ms, uint32_t code, std::string reason);
 };
 } // namespace libwt

@@ -218,6 +218,21 @@ Bytes CloseCapsule(uint32_t code, std::string_view reason)
     return Frame(DataFrame, capsule);
 }
 
+Bytes Goaway(uint64_t id)
+{
+    Bytes payload;
+    WriteVarInt(payload, id);
+    return Frame(GoawayFrame, payload);
+}
+
+Bytes DrainCapsule()
+{
+    Bytes capsule;
+    WriteVarInt(capsule, DrainWebTransportSessionCapsule);
+    WriteVarInt(capsule, 0);
+    return Frame(DataFrame, capsule);
+}
+
 SessionCloseInfo ParseCloseCapsule(const uint8_t *data, size_t size)
 {
     SessionCloseInfo info;

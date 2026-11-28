@@ -100,6 +100,7 @@ struct Events
     std::condition_variable cv;
     int c_session = 0, c_close = 0, c_fail = 0;
     int s_session = 0, s_close = 0, s_request = 0;
+    int c_drain = 0, s_drain = 0;
     std::string fail_reason;
     std::optional<SessionCloseInfo> c_info, s_info; // From on_close.
     SessionPtr client_session, server_session;
@@ -130,6 +131,7 @@ struct Fixture
     Events ev;
     std::atomic<bool> accept{true};
     uint32_t idle_ms = 30000;
+    bool close_on_drain = false; // The client closes with (3, "done") when asked to drain.
     uint16_t port = 0;
     std::unique_ptr<Server> server;
     std::unique_ptr<Client> client;
@@ -175,6 +177,7 @@ struct Fixture
                         x.Finish();
                 });
             });
+            s->SetDrainHandler([e](Session &) { Update(*e, [&] { ++e->s_drain; }); });
             Update(*e, [&] {
                 e->server_session = s;
                 ++e->s_session;
@@ -212,7 +215,7 @@ struct Fixture
         if (!trust_system)
             c.verify_certificate = [](const uint8_t *, size_t) { return true; };
         Events *e = &ev;
-        c.on_session = [e](const SessionPtr &s) {
+        c.on_session = [e, this](const SessionPtr &s) {
             s->SetDatagramHandler([e](Session &, const uint8_t *d, size_t n) {
                 Update(*e, [&] { e->client_datagrams.emplace_back(reinterpret_cast<const char *>(d), n); });
             });
@@ -234,6 +237,11 @@ struct Fixture
                             rec->closed = true;
                     });
                 });
+            });
+            s->SetDrainHandler([e, this](Session &self) {
+                Update(*e, [&] { ++e->c_drain; });
+                if (close_on_drain)
+                    self.Close(3, "done");
             });
             Update(*e, [&] {
                 e->client_session = s;
@@ -512,6 +520,75 @@ bool TestCloseInfo()
     return true;
 }
 
+using Ms = std::chrono::milliseconds;
+
+bool TestShutdown()
+{
+    {
+        Fixture f; // The client closes on drain: the session ends well before the timeout.
+        f.close_on_drain = true;
+        CHECK(f.Up());
+        const auto start = Clock::now();
+        f.server->Shutdown(3000, 9, "restart");
+        CHECK(Clock::now() - start < Ms(2000));
+        CHECK(WaitUntil(f.ev, [&] { return f.ev.c_close == 1 && f.ev.s_close == 1; }));
+        std::lock_guard<std::mutex> lock(f.ev.m);
+        CHECK(f.ev.c_drain == 1 && f.ev.s_drain == 0);
+        CHECK(Is(f.ev.c_info, SessionCloseCause::LocalClose, 3, "done"));
+        CHECK(Is(f.ev.s_info, SessionCloseCause::PeerClose, 3, "done"));
+        CHECK(f.ev.client_session->IsDraining());
+    }
+    {
+        Fixture f; // The client ignores the drain: closed after the timeout with the code.
+        CHECK(f.Up());
+        const auto start = Clock::now();
+        f.server->Shutdown(500, 9, "restart");
+        const auto elapsed = Clock::now() - start;
+        CHECK(elapsed >= Ms(450) && elapsed < Ms(3000));
+        CHECK(WaitUntil(f.ev, [&] { return f.ev.c_close == 1 && f.ev.s_close == 1; }));
+        std::lock_guard<std::mutex> lock(f.ev.m);
+        CHECK(f.ev.c_drain == 1);
+        CHECK(Is(f.ev.c_info, SessionCloseCause::PeerClose, 9, "restart"));
+        CHECK(Is(f.ev.s_info, SessionCloseCause::EndpointStopped, 9, "restart"));
+    }
+    {
+        Fixture f; // A connection started during Shutdown is refused.
+        CHECK(f.Up());
+        std::thread shutdown([&] { f.server->Shutdown(1000); });
+        CHECK(WaitUntil(f.ev, [&] { return f.ev.c_drain == 1; }));
+        Fixture late;
+        CHECK(late.Connect(late.MakeConfig(f.port)));
+        const bool refused = WaitUntil(late.ev, [&] { return late.ev.c_fail == 1; });
+        shutdown.join();
+        CHECK(refused && late.ev.c_session == 0);
+    }
+    return true;
+}
+
+bool TestDrain()
+{
+    for (bool by_client : {true, false})
+    {
+        Fixture f;
+        CHECK(f.Up());
+        SessionPtr asker, asked;
+        {
+            std::lock_guard<std::mutex> lock(f.ev.m);
+            asker = by_client ? f.ev.client_session : f.ev.server_session;
+            asked = by_client ? f.ev.server_session : f.ev.client_session;
+        }
+        CHECK(!asked->IsDraining());
+        asker->Drain();
+        CHECK(WaitUntil(f.ev, [&] { return (by_client ? f.ev.s_drain : f.ev.c_drain) == 1; }));
+        CHECK(asked->IsDraining() && !asker->IsDraining());
+        asker->Drain(); // The handler runs once.
+        std::this_thread::sleep_for(Ms(200));
+        std::lock_guard<std::mutex> lock(f.ev.m);
+        CHECK(f.ev.s_drain + f.ev.c_drain == 1 && f.ev.c_close == 0 && f.ev.s_close == 0);
+    }
+    return true;
+}
+
 bool TestReject()
 {
     Fixture f;
@@ -658,6 +735,8 @@ int main()
         {"server-opened streams", TestServerOpenedStreams},
         {"close", TestClose},
         {"close info", TestCloseInfo},
+        {"shutdown", TestShutdown},
+        {"drain", TestDrain},
         {"reject 403", TestReject},
         {"verify_certificate", TestVerifyCertificate},
         {"system trust fails", TestSystemTrustFails},

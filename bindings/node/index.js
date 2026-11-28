@@ -51,6 +51,7 @@ class Stream extends EventEmitter {
 class Session extends EventEmitter {
   #handle;
   #open;
+  #draining = false;
   constructor(key, id, handle, request, protocolVersion, open) {
     super();
     if (key !== sessionKey) throw new TypeError('Session instances are created by libwt');
@@ -67,6 +68,14 @@ class Session extends EventEmitter {
     });
     this.#handle = handle;
     this.#open = open;
+    this.once('draining', () => (this.#draining = true));
+  }
+  // True once the peer asked to end the session (DRAIN or GOAWAY); 'draining' announces it.
+  get draining() {
+    return this.#draining;
+  }
+  drain() {
+    native.drain(this.#handle);
   }
   get closed() {
     return native.sessionClosed(this.#handle);
@@ -175,6 +184,7 @@ class Endpoint extends EventEmitter {
             const session = this.#sessions.get(event.id);
             if (!session) continue;
             if (event.type === 'datagram') session.emit('datagram', event.data);
+            else if (event.type === 'draining') session.emit('draining');
             else if (event.type === 'close') {
               this.#sessions.delete(event.id);
               this.#events.splice(this.#eventIndex, 0, { type: 'server-close', session });
@@ -218,6 +228,19 @@ class Server extends Endpoint {
   stop() {
     this.#started = false;
     native.stop(this.handle);
+    this.poll(Infinity);
+  }
+  // Blocks like stop(): GOAWAY and DRAIN, up to `timeout` ms for sessions to end, then
+  // close(closeCode, reason) for the rest.
+  shutdown({ timeout = 0, closeCode = 0, reason = '' } = {}) {
+    if (typeof reason !== 'string') throw new TypeError('reason must be a string');
+    this.#started = false;
+    native.shutdown(
+      this.handle,
+      errorCode(timeout, 'timeout'),
+      errorCode(closeCode, 'closeCode'),
+      reason,
+    );
     this.poll(Infinity);
   }
   // Like net.Server: a started server keeps the process alive unless unref()ed.

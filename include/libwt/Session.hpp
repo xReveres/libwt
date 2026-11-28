@@ -179,6 +179,9 @@ class Session
     using DatagramHandler = std::function<void(Session &, const uint8_t *, size_t)>;
     // Called for each accepted peer-opened stream, before any of its data or events.
     using StreamHandler = std::function<void(Session &, const StreamPtr &)>;
+    // Called once when the peer asks to end the session (DRAIN_WEBTRANSPORT_SESSION or
+    // HTTP/3 GOAWAY); the session stays usable until it is closed.
+    using DrainHandler = std::function<void(Session &)>;
     ~Session();
     // Thread-safe, nonblocking. False means closed, too large, or queue full.
     // True means queued, not acknowledged. The library copies the payload.
@@ -192,6 +195,12 @@ class Session
     // once and on_close runs when the peer finishes the CONNECT stream or close_timeout_ms
     // passes. reason is cut to 1024 bytes at a UTF-8 boundary.
     void Close(uint32_t code = 0, std::string_view reason = {});
+    // Sends DRAIN_WEBTRANSPORT_SESSION: asks the peer to end the session. Thread-safe.
+    void Drain();
+    // True once the peer asked to end the session. Replacing the handler does not cancel
+    // a callback already in progress.
+    bool IsDraining() const;
+    void SetDrainHandler(DrainHandler handler);
     // nullopt until on_close is called. Thread-safe.
     std::optional<SessionCloseInfo> GetCloseInfo() const;
     uint64_t Id() const;

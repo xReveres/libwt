@@ -29,6 +29,11 @@ class Server
     // callbacks; application callback state must outlive Stop/the destructor.
     bool Start(std::string &error);
     void Stop();
+    // Stops accepting connections, sends GOAWAY and DRAIN_WEBTRANSPORT_SESSION, waits up to
+    // timeout_ms for the sessions to end, closes the rest with Session::Close(code, reason)
+    // (their cause is EndpointStopped), waits up to close_timeout_ms for the peers' FINs,
+    // then behaves like Stop. Blocks like Stop.
+    void Shutdown(uint32_t timeout_ms, uint32_t code = 0, std::string_view reason = {});
     ServerStatistics GetStatistics() const;
     // Transactional TLS rotation for new connections; live sessions stay open.
     bool ReloadCertificate(const std::string &certificate_file, const std::string &private_key_file,

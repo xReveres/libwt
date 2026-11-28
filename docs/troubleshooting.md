@@ -90,8 +90,16 @@ and `PeerClose` carry the application code and reason. `PeerStreamEnded` is a pe
 ended the CONNECT stream without a capsule. `IdleTimeout` means no packets for
 `idle_timeout_ms`. `ConnectionLost` has `transport_error`: the peer's CONNECTION_CLOSE code
 or a local QUIC status. `ProtocolError` has the HTTP/3 error code this side closed with, so
-check the log. `EndpointStopped` is a local `Stop()`/`Close()`. A browser that closes the
+check the log. `EndpointStopped` is a local `Stop()`/`Close()` or a `Shutdown()` that ran out of time. A browser that closes the
 page also shows as `PeerClose` or `ConnectionLost`.
+
+**Rolling restart.** Call `Server::Shutdown(timeout_ms, code, reason)` (`server.shutdown()` in
+Node) instead of `Stop()`. Peers get GOAWAY and DRAIN; set a drain handler (`'draining'`
+event) that finishes the work and calls `Close()` so the session ends before the timeout.
+Peers that ignore the drain are closed with your code and reason after `timeout_ms`
+(`cause` `EndpointStopped` here, `PeerClose` there). In Node `shutdown()` blocks the event
+loop like `stop()`, so a client in the same process cannot react during it. Browsers expose
+the drain as the `WebTransport.draining` promise.
 
 **After `Close()` the session stays open for a moment.** `on_close` runs when the peer
 finishes the CONNECT stream, or after `close_timeout_ms` without packets from it.

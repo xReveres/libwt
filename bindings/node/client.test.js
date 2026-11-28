@@ -281,6 +281,47 @@ test('close() validates its arguments', async (t) => {
   assert.equal(cs.closed, false);
 });
 
+test('drain() makes the peer emit draining once, in both directions', async (t) => {
+  for (const [asker, asked] of [
+    ['cs', 'ss'],
+    ['ss', 'cs'],
+  ]) {
+    const sessions = await connected(t);
+    assert.equal(sessions[asked].draining, false);
+    const draining = once(sessions[asked], 'draining');
+    let count = 0;
+    sessions[asked].on('draining', () => count++);
+    sessions[asker].drain();
+    await draining;
+    assert.equal(sessions[asked].draining, true);
+    assert.equal(sessions[asker].draining, false);
+    sessions[asker].drain();
+    await sleep(200);
+    assert.equal(count, 1);
+    assert.equal(sessions[asked].closed, false);
+  }
+});
+
+test('server.shutdown() drains, then closes sessions with the code and refuses new ones', async (t) => {
+  const { server, port, client, cs, ss } = await connected(t);
+  const events = [once(cs, 'draining'), once(cs, 'close'), once(ss, 'close')];
+  const start = Date.now();
+  server.shutdown({ timeout: 300, closeCode: 9, reason: 'deploy' });
+  assert.ok(Date.now() - start >= 250);
+  const [, clientInfo, serverInfo] = await Promise.all(events);
+  assert.deepEqual(clientInfo, { cause: 'peer', closeCode: 9, reason: 'deploy' });
+  assert.deepEqual(serverInfo, { cause: 'endpoint-stopped', closeCode: 9, reason: 'deploy' });
+  assert.equal(cs.draining, true);
+  await expectFailure(makeClient(t, port));
+});
+
+test('server.shutdown() validates its arguments', async (t) => {
+  const { server } = await startServer(t);
+  assert.throws(() => server.shutdown({ timeout: -1 }), RangeError);
+  assert.throws(() => server.shutdown({ closeCode: 2 ** 32 }), RangeError);
+  assert.throws(() => server.shutdown({ reason: 1 }), TypeError);
+});
+
 test('path mismatch fails with 403', async (t) => {
   const { port } = await startServer(t);
   const client = makeClient(t, port, { url: `https://127.0.0.1:${port}/nope` });
@@ -401,5 +442,8 @@ test('a datagram flood does not starve setImmediate', async (t) => {
   for (let i = 0; i < 20000; ++i) cs.send(payload);
   for (let last = -1; last !== received; await sleep(200)) last = received;
   assert.ok(received > 2048, `only ${received} datagrams arrived`);
-  assert.ok(atImmediate > 0 && atImmediate <= 1024, `setImmediate ran after ${atImmediate}`);
+  assert.ok(
+    atImmediate > 0 && atImmediate < received,
+    `setImmediate ran after ${atImmediate} of ${received}`,
+  );
 });

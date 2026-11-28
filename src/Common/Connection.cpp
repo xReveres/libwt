@@ -34,6 +34,25 @@ void Session::SetDatagramHandler(DatagramHandler handler)
         }
     }
 }
+void Session::SetDrainHandler(DrainHandler handler)
+{
+    DrainHandler previous;
+    std::lock_guard<std::mutex> lock(impl_->handler_mutex);
+    if (!impl_->closed)
+    {
+        previous = std::move(impl_->drain_handler);
+        impl_->drain_handler = std::move(handler);
+    }
+}
+bool Session::IsDraining() const
+{
+    std::lock_guard<std::mutex> lock(impl_->handler_mutex);
+    return impl_->draining;
+}
+void Session::Drain()
+{
+    impl_->drain();
+}
 const Request &Session::GetRequest() const
 {
     return impl_->request;
@@ -128,6 +147,83 @@ void detail::Endpoint::Connection::CloseSession(uint64_t id, uint32_t code, std:
         connect->fin_sent = true;
     }
     Send(*connect, CloseCapsule(code, reason), QUIC_SEND_FLAG_FIN);
+}
+
+void detail::Endpoint::Connection::DrainSession(uint64_t id)
+{
+    std::shared_ptr<Stream> connect;
+    {
+        std::lock_guard<std::mutex> lock(send_mutex);
+        if (!handle || closing || !session_active || !session || session->Id() != id)
+            return;
+        for (auto &candidate : StreamSnapshot())
+            if (candidate->session_stream && candidate->handle)
+                connect = candidate;
+    }
+    if (connect)
+        Send(*connect, DrainCapsule());
+}
+
+void detail::Endpoint::Connection::GoAway()
+{
+    std::shared_ptr<Stream> control;
+    uint64_t next = 0, id = 0; // Stream ID of the first request we will not process.
+    {
+        std::lock_guard<std::mutex> lock(send_mutex);
+        if (!handle || closing || going_away.exchange(true))
+            return;
+        if (session_active && session)
+            next = session_stream_id + 4, id = session->Id();
+        for (auto &candidate : StreamSnapshot())
+            if (candidate->kind == ControlStream && candidate->local && candidate->handle)
+                control = candidate;
+    }
+    if (control)
+        Send(*control, Goaway(next));
+    if (id)
+        DrainSession(id);
+}
+
+void detail::Endpoint::Connection::EndSession(uint32_t code, std::string reason)
+{
+    uint64_t id;
+    {
+        std::lock_guard<std::mutex> lock(send_mutex);
+        if (!session)
+            return;
+        Cause(SessionCloseCause::EndpointStopped, code, reason);
+        id = session->Id();
+    }
+    CloseSession(id, code, std::move(reason));
+}
+
+void detail::Endpoint::Connection::PeerDrain()
+{
+    SessionPtr current;
+    {
+        std::lock_guard<std::mutex> lock(send_mutex);
+        if (session_active)
+            current = session;
+    }
+    Session::DrainHandler handler;
+    {
+        if (!current)
+            return;
+        std::lock_guard<std::mutex> lock(current->impl_->handler_mutex);
+        if (current->impl_->closed || std::exchange(current->impl_->draining, true))
+            return;
+        handler = current->impl_->drain_handler;
+    }
+    try
+    {
+        if (handler)
+            handler(*current);
+    }
+    catch (...)
+    {
+        detail::RecordCallbackError(*owner.counters, *current->impl_->counters);
+        owner.Log(LogLevel::Error, "drain handler threw", current->Id());
+    }
 }
 
 TransportStatistics detail::Endpoint::Connection::GetTransportStatistics(uint64_t id)
@@ -256,12 +352,14 @@ void detail::Endpoint::Connection::FinishSession(std::optional<SessionCloseInfo>
     {
         Session::DatagramHandler previous;
         Session::StreamHandler previous_streams;
+        Session::DrainHandler previous_drain;
         {
             std::lock_guard<std::mutex> lock(ended->impl_->handler_mutex);
             ended->impl_->closed = true;
             ended->impl_->close_info = info;
             previous = std::move(ended->impl_->datagram_handler);
             previous_streams = std::move(ended->impl_->stream_handler);
+            previous_drain = std::move(ended->impl_->drain_handler);
         }
         for (auto &stream : StreamSnapshot())
             if (stream->app && stream->handle)
@@ -342,6 +440,11 @@ SessionPtr detail::Endpoint::Connection::NewSession(Request incoming)
     {
         if (auto connection = weak.lock())
             connection->CloseSession(id, code, std::move(reason));
+    };
+    state->drain = [weak, id]
+    {
+        if (auto connection = weak.lock())
+            connection->DrainSession(id);
     };
     return SessionPtr(new Session(std::move(state)));
 }

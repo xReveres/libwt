@@ -33,8 +33,12 @@ bool detail::Endpoint::Connection::Capsules(Stream &stream, const uint8_t *data,
             stream.capsules.clear();
             return true;
         }
-        if (type == DrainWebTransportSessionCapsule && length != 0)
-            return false; // DRAIN_WEBTRANSPORT_SESSION.
+        if (type == DrainWebTransportSessionCapsule)
+        {
+            if (length != 0)
+                return false;
+            PeerDrain();
+        }
         // Unknown capsules and draft flow control capsules are ignored.
     }
     stream.capsules.erase(stream.capsules.begin(), stream.capsules.begin() + consumed);
@@ -171,6 +175,14 @@ void detail::Endpoint::Connection::Process(Stream &stream)
                 {
                     Shutdown(H3FrameError);
                     return;
+                }
+                if (type == GoawayFrame)
+                {
+                    for (auto &other : StreamSnapshot())
+                        if (client && !session_used && other->local &&
+                            other->kind == RequestStream && other->id <= value)
+                            Fail("server is going away"); // The CONNECT will not be processed.
+                    PeerDrain();
                 }
             }
         }

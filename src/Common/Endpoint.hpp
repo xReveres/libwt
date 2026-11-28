@@ -25,10 +25,13 @@ struct Session::Impl
     ProtocolVersion version = ProtocolVersion::Draft02;
     std::mutex handler_mutex;
     Session::DatagramHandler datagram_handler;
+    Session::DrainHandler drain_handler;
+    bool draining = false; // Guarded by handler_mutex.
     bool closed = false;
     std::optional<SessionCloseInfo> close_info; // Guarded by handler_mutex.
     std::function<DatagramResult(const void *, size_t)> send;
     std::function<void(uint32_t, std::string)> close;
+    std::function<void()> drain;
     std::function<TransportStatistics()> transport;
     std::function<size_t()> datagram_limit;
     std::function<StreamPtr(bool bidirectional)> open;
@@ -118,6 +121,7 @@ struct Endpoint
         bool closing = false;
         bool session_active = false;
         bool session_used = false;
+        std::atomic<bool> going_away{false}; // Server: GOAWAY sent; new CONNECTs are rejected.
         bool settings_received = false;
         unsigned critical_streams = 0;
         PeerSettings peer_settings;
@@ -149,6 +153,10 @@ struct Endpoint
         bool ShutdownLocked(uint64_t error);
         void Shutdown(uint64_t error);
         void CloseSession(uint64_t id, uint32_t code, std::string reason);
+        void DrainSession(uint64_t id);                          // Sends the DRAIN capsule.
+        void GoAway();                                           // GOAWAY, then DrainSession.
+        void EndSession(uint32_t code, std::string reason);      // Shutdown timeout: Close.
+        void PeerDrain();                                        // DRAIN or GOAWAY arrived.
         TransportStatistics GetTransportStatistics(uint64_t id);
         // Largest datagram payload session id can send now; nullopt when it cannot
         // send datagrams at all. Caller holds send_mutex.
@@ -210,6 +218,7 @@ struct Endpoint
     QUIC_SETTINGS Settings() const;
     // MsQuicOpen2 + RegistrationOpen.
     bool Open(std::string &error);
+    std::vector<std::shared_ptr<Connection>> Snapshot();
     // Shuts down every connection, waits for their callbacks, then releases MsQuic.
     void Close();
 };

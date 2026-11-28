@@ -1,5 +1,6 @@
 #include "ServerImpl.hpp"
 #include <arpa/inet.h>
+#include <chrono>
 
 namespace libwt
 {
@@ -93,6 +94,31 @@ void Server::Impl::Stop()
     }
     Close();
 }
+void Server::Impl::Shutdown(uint32_t timeout_ms, uint32_t code, std::string reason)
+{
+    const auto drained = [this](uint32_t ms)
+    {
+        std::unique_lock<std::mutex> lock(connections_mutex);
+        return connections_changed.wait_for(lock, std::chrono::milliseconds(ms),
+                                            [this] { return connections.empty(); });
+    };
+    {
+        std::lock_guard<std::mutex> lock(connections_mutex);
+        accepting = false;
+    }
+    if (listener)
+        api->ListenerStop(listener);
+    reason.resize(Utf8Prefix(reason, MaxCloseReasonBytes));
+    for (auto &connection : Snapshot())
+        connection->GoAway();
+    if (!drained(timeout_ms))
+    {
+        for (auto &connection : Snapshot())
+            connection->EndSession(code, reason);
+        drained(Config().close_timeout_ms);
+    }
+    Stop();
+}
 Server::Server(ServerConfig config) : impl_(std::make_unique<Impl>(std::move(config)))
 {
 }
@@ -103,6 +129,10 @@ Server::~Server()
 void Server::Stop()
 {
     impl_->Stop();
+}
+void Server::Shutdown(uint32_t timeout_ms, uint32_t code, std::string_view reason)
+{
+    impl_->Shutdown(timeout_ms, code, std::string(reason));
 }
 ServerStatistics Server::GetStatistics() const
 {

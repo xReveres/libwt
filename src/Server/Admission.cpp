@@ -24,11 +24,11 @@ void detail::Endpoint::Connection::TryOpen(Stream &stream)
         Reject(stream, 400);
         return;
     }
-    if (session_used)
+    if (session_used || going_away)
     {
         ++owner.counters->sessions_rejected;
         owner.Log(LogLevel::Warning,
-                  "CONNECT rejected because the connection already has a session");
+                  "CONNECT rejected: the connection has a session or is going away");
         stream.finished = true;
         owner.api->StreamShutdown(stream.handle, QUIC_STREAM_SHUTDOWN_FLAG_ABORT,
                                   H3RequestRejected);

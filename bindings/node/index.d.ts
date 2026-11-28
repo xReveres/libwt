@@ -202,6 +202,10 @@ export class Session extends EventEmitter {
    * for a non-string `reason`; `reason` is cut to 1024 bytes at a UTF-8 boundary.
    */
   close(options?: { closeCode?: number; reason?: string }): void;
+  /** Sends DRAIN_WEBTRANSPORT_SESSION: asks the peer to end the session. */
+  drain(): void;
+  /** True once the peer asked to end the session ('draining' was emitted). */
+  readonly draining: boolean;
   openBidirectionalStream(): Stream | null;
   openUnidirectionalStream(): Stream | null;
   statistics(): SessionStatistics;
@@ -209,12 +213,20 @@ export class Session extends EventEmitter {
   on(event: 'datagram', listener: (data: Buffer) => void): this;
   on(event: 'stream', listener: (stream: Stream) => void): this;
   on(event: 'close', listener: (info: SessionCloseInfo) => void): this;
+  /** The peer sent DRAIN_WEBTRANSPORT_SESSION or HTTP/3 GOAWAY; emitted once. */
+  on(event: 'draining', listener: () => void): this;
 }
 export class Server extends EventEmitter {
   constructor(config: Config);
   start(): void;
   poll(): void;
   stop(): void;
+  /**
+   * Blocks like `stop()`: stops accepting connections, sends GOAWAY and DRAIN, waits up to
+   * `timeout` ms for sessions to end, closes the rest with `closeCode` and `reason`, then stops.
+   * JavaScript does not run meanwhile, so an in-process client cannot react to the drain.
+   */
+  shutdown(options?: { timeout?: number; closeCode?: number; reason?: string }): void;
   ref(): this;
   unref(): this;
   reloadCertificate(cert: string, key: string): void;

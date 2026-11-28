@@ -87,6 +87,9 @@ Applications do not need to include their headers.
    when the peer's FIN arrives (the connection is then closed with `H3_NO_ERROR`) or the
    timeout expires. A peer close capsule (answered with FIN) or request-stream closure also
    ends the session. `on_close` receives the first recorded cause.
+9. `Server::Shutdown` stops the listener, sends GOAWAY on each control stream and a DRAIN
+   capsule on each CONNECT stream, rejects later CONNECTs, waits on `connections_changed`,
+   then closes the remaining sessions with step 8 and runs `Stop()`.
 
 ### Client
 
@@ -100,7 +103,8 @@ Applications do not need to include their headers.
 5. HTTP 200 publishes the session through `on_session`. A handshake, certificate, SETTINGS,
    or non-200 failure calls `on_failure` instead; neither `on_session` nor `on_close` runs.
 6. Datagrams, streams, and close capsules follow the server rules. Server-opened streams reach
-   the session's stream handler.
+   the session's stream handler. A DRAIN capsule or GOAWAY calls the drain handler once; GOAWAY
+   with an ID at or below the CONNECT stream's before the 200 fails with "server is going away".
 7. A published session ends through `Close()`, a CLOSE capsule, or connection loss, and
    `on_close` runs with the cause (see [session end](api.md#session-end)). `Client::Close()` waits for callbacks.
 
@@ -162,8 +166,9 @@ See the [C++ API](api.md#streams) for semantics.
 - QPACK dynamic table capacity and blocked-stream count are zero. Headers use the
   static table or literals; dynamic-table instructions are restricted accordingly.
 - Connection migration and TLS session resumption are disabled in the MsQuic configuration.
-- CLOSE capsules end sessions. Unknown capsules and draft flow-control capsules are ignored;
-  a DRAIN capsule must have an empty payload.
+- CLOSE capsules end sessions. DRAIN capsules (empty payload) and GOAWAY frames call the
+  session's drain handler; they never end a session by themselves. Unknown capsules and
+  draft flow-control capsules are ignored.
 
 The following constants are internal implementation limits, not configuration options.
 Tracked peer streams cannot exceed the advertised QUIC limits, which derive from
