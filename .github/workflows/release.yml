@@ -55,7 +55,7 @@ jobs:
       # The flood test sends 20000 loopback datagrams without pacing and loses most of them in
       # Release builds (it also fails with a shared Release build), so it is skipped here.
       - name: Node tests on the built addon
-        run: LIBWT_NODE_ADDON="$PWD/build/prebuild/bindings/node/wt_node.node" node --test --test-skip-pattern='datagram flood' bindings/node/test.js bindings/node/client.test.js
+        run: LIBWT_NODE_ADDON="$PWD/build/prebuild/bindings/node/wt_node.node" node --test bindings/node/test.js bindings/node/client.test.js
       - name: Pack
         run: |
           mkdir dist

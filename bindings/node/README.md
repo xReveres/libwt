@@ -24,9 +24,9 @@ const server = new Server({
   path: '/echo',
 });
 server.on('session', (session) => {
-  session.on('datagram', (data) => session.send(data));
+  session.datagrams.readable.pipeTo(session.datagrams.writable).catch(() => {});
 });
-server.start();
+await server.start();
 ```
 
 ## Client
@@ -38,13 +38,16 @@ const client = new Client({
   url: 'https://127.0.0.1:4433/echo',
   serverCertificateHashes: [{ algorithm: 'sha-256', value: certificateSha256 }],
 });
-client.on('session', (session) => {
-  session.on('datagram', (data) => console.log('echo', data.toString()));
-  session.send(Buffer.from('hello'));
-});
-client.on('failure', (reason) => console.error(reason));
-client.connect();
+const session = await client.connect(); // rejects with WebTransportError on failure
+const writer = session.datagrams.writable.getWriter();
+await writer.write(Buffer.from('hello'));
+const { value } = await session.datagrams.readable.getReader().read();
+console.log('echo', Buffer.from(value).toString());
 ```
+
+The API mirrors the browser `WebTransport`: `session.closed`, `session.draining`,
+`createBidirectionalStream()`, `incomingBidirectionalStreams` and WHATWG streams with
+backpressure.
 
 ## License
 

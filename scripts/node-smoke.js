@@ -51,28 +51,27 @@ async function main() {
       url: `https://127.0.0.1:${port}/echo`,
       serverCertificateHashes: [{ algorithm: 'sha-256', value }],
     });
-    const reply = new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('timed out')), 10000);
-      server.on('session', (session) => session.on('datagram', (data) => session.send(data)));
-      client.on('failure', reject);
-      client.on('session', (session) => {
-        session.on('datagram', (data) => {
-          clearTimeout(timer);
-          resolve(data);
-        });
-        // Datagrams are unreliable; resend until the echo arrives.
-        const interval = setInterval(() => session.send(Buffer.from('smoke')), 100);
-        timer.unref();
-        session.on('datagram', () => clearInterval(interval));
-      });
-    });
-    server.start();
-    client.connect();
+    server.on('session', (session) =>
+      session.datagrams.readable.pipeTo(session.datagrams.writable).catch(() => {}),
+    );
+    await server.start();
     try {
-      assert.equal((await reply).toString(), 'smoke');
+      const session = await client.connect();
+      const writer = session.datagrams.writable.getWriter();
+      const reader = session.datagrams.readable.getReader();
+      // Datagrams are unreliable; resend until the echo arrives.
+      const interval = setInterval(() => writer.write(Buffer.from('smoke')).catch(() => {}), 100);
+      const timer = setTimeout(() => reader.cancel(new Error('timed out')), 10000);
+      try {
+        const { value } = await reader.read();
+        assert.equal(Buffer.from(value).toString(), 'smoke');
+      } finally {
+        clearInterval(interval);
+        clearTimeout(timer);
+      }
     } finally {
-      client.close();
-      server.stop();
+      await client.close();
+      await server.stop();
     }
     console.log('libwt smoke test passed');
   } finally {
