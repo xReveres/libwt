@@ -75,13 +75,13 @@ support. The ordinary aioquic test does not test the browser API.
 
 ## Datagrams and callbacks
 
-**Send returns `Size` / `'size'`.** The payload plus its HTTP/3 identifier must fit
+**Send returns `TooLarge` / `'too-large'`.** The payload plus its HTTP/3 identifier must fit
 the negotiated datagram limit. The 65,535-byte internal ceiling is not the usable
 network payload size. `Session::MaxDatagramSize()` / `session.datagrams.maxDatagramSize`
 gives the current limit; it can change during the session (path MTU, datagram state).
 Reduce the payload; there is no built-in fragmentation API.
 
-**Send returns `Queue` / `'queue'`.** Native outstanding sends have a fixed limit
+**Send returns `QueueFull` / `'queue-full'`.** Native outstanding sends have a fixed limit
 of 64 per connection, shared with control sends. Apply application pacing or retry
 later if appropriate. Do not spin in a callback waiting for capacity.
 
@@ -104,7 +104,7 @@ the drain as the `WebTransport.draining` promise.
 **After `Close()` the session stays open for a moment.** `on_close` runs when the peer
 finishes the CONNECT stream, or after `close_timeout_ms` without packets from it.
 
-**Send returns `State` / `'state'`.** The session may be closing or closed, or
+**Send returns `Closed` / `'closed'`.** The session may be closing or closed, or
 datagram sending may be unavailable. Use session close notifications to stop
 producing data. A previously accepted send still has no delivery guarantee.
 

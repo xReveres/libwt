@@ -104,14 +104,14 @@ int main(int argc, char **argv)
             session->SetDatagramHandler(
                 [](libwt::Session &active, const uint8_t *data, size_t size)
                 {
-                    if (!active.SendDatagram(data, size))
+                    if (active.SendDatagram(data, size) != libwt::SendResult::Accepted)
                         std::abort();
                 });
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 replaced = session;
             }
-            if (!session->SendDatagram("ready", 5))
+            if (session->SendDatagram("ready", 5) != libwt::SendResult::Accepted)
                 std::abort();
             return;
         }
@@ -137,12 +137,12 @@ int main(int argc, char **argv)
                 if (payload == "burst")
                 {
                     for (int i = 0; i < 32; ++i)
-                        if (!active.SendDatagram(data, size))
+                        if (active.SendDatagram(data, size) != libwt::SendResult::Accepted)
                             std::abort();
                     active.Close();
                     return;
                 }
-                if (!active.SendDatagram(data, size))
+                if (active.SendDatagram(data, size) != libwt::SendResult::Accepted)
                     std::abort();
             });
     };
@@ -205,8 +205,8 @@ int main(int argc, char **argv)
         error_logs < 5 || !logger_threw || reentrant_log_closes != 1 ||
         first->GetTransportStatistics().available)
         return 4;
-    if (first->TrySendDatagram("x", 1) != libwt::DatagramResult::State ||
-        first->GetStatistics().send_rejected_state != 1)
+    if (first->SendDatagram("x", 1) != libwt::SendResult::Closed ||
+        first->GetStatistics().send_rejected_closed != 1)
         return 5;
     const auto before_restart = server.GetStatistics();
     if (!server.Start(error))
@@ -215,7 +215,7 @@ int main(int argc, char **argv)
     const auto after_restart = server.GetStatistics();
     if (after_restart.sessions_accepted != before_restart.sessions_accepted ||
         after_restart.datagrams_sent != before_restart.datagrams_sent ||
-        after_restart.send_rejected_state != before_restart.send_rejected_state ||
+        after_restart.send_rejected_closed != before_restart.send_rejected_closed ||
         after_restart.active_connections != 0)
         return 7;
     std::cout << "PASS session statistics, retained counters, restart\n";

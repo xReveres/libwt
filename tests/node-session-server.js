@@ -64,7 +64,7 @@ process.on('SIGUSR1', async () => {
     assert.equal(serverCloses, 1);
     assert(logs.some((record) => record.level === 'error' && record.sessionId === retained.id));
     assert.equal(retained.closed, true);
-    assert.equal(retained.send(Buffer.from('after-close')), 'state');
+    assert.equal(retained.send(Buffer.from('after-close')), 'closed');
     assert.throws(() => retained.send('invalid'), /Buffer/);
     retained.close();
     retained.close();
@@ -72,7 +72,7 @@ process.on('SIGUSR1', async () => {
     const stats = retained.statistics();
     assert.equal(stats.datagrams_received, 2n);
     assert.equal(stats.bytes_received, 6n);
-    assert.equal(stats.send_rejected_state, 1n);
+    assert.equal(stats.send_rejected_closed, 1n);
     assert.equal(stats.bridge_dropped_datagrams, 0n);
     const weak = new WeakRef(retained);
     retained = null;

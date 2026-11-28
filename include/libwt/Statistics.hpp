@@ -3,10 +3,13 @@
 
 namespace libwt
 {
-// Monotonic totals for one server lifetime, except active_* gauges.
+// Monotonic totals for one Server or Client lifetime, except active_* gauges.
+// For a Client, connections_accepted and connections_rejected stay 0 (they count incoming
+// connections); connections_connected counts completed handshakes, connections_closed ended
+// connections, and active_connections is 0 or 1. sessions_* and streams_* count as usual.
 // Byte totals count application payload only. Snapshots are race-free but are
 // not atomic across fields. Accepted sends are not delivery confirmations.
-struct ServerStatistics
+struct EndpointStatistics
 {
     uint64_t connections_accepted = 0;
     uint64_t connections_rejected = 0;
@@ -22,9 +25,9 @@ struct ServerStatistics
     uint64_t datagrams_ignored = 0;
     uint64_t datagrams_sent = 0;
     uint64_t bytes_sent = 0;
-    uint64_t send_rejected_size = 0;
-    uint64_t send_rejected_queue = 0;
-    uint64_t send_rejected_state = 0;
+    uint64_t send_rejected_too_large = 0;
+    uint64_t send_rejected_queue_full = 0;
+    uint64_t send_rejected_closed = 0;
     uint64_t send_errors = 0;
     uint64_t datagrams_acknowledged = 0;
     uint64_t datagrams_lost = 0;
@@ -42,13 +45,12 @@ struct ServerStatistics
     uint64_t stream_chunks_received = 0;
     uint64_t stream_bytes_sent = 0;
     uint64_t stream_sends = 0; // Accepted Stream::Send calls (messages, if one per call).
-    uint64_t stream_send_rejected_size = 0;
-    uint64_t stream_send_rejected_queue = 0;
-    uint64_t stream_send_rejected_state = 0;
+    uint64_t stream_send_rejected_too_large = 0;
+    uint64_t stream_send_rejected_queue_full = 0;
+    uint64_t stream_send_rejected_closed = 0;
     uint64_t stream_send_errors = 0;
     uint64_t stream_queued_bytes = 0; // Gauge: accepted, not yet completed by MsQuic.
 };
-using Statistics = ServerStatistics;
 
 // Monotonic totals for one session, including pending send outcomes after close.
 // Byte totals count application payload only. Snapshots are race-free but are
@@ -59,9 +61,9 @@ struct SessionStatistics
     uint64_t bytes_received = 0;
     uint64_t datagrams_sent = 0;
     uint64_t bytes_sent = 0;
-    uint64_t send_rejected_size = 0;
-    uint64_t send_rejected_queue = 0;
-    uint64_t send_rejected_state = 0;
+    uint64_t send_rejected_too_large = 0;
+    uint64_t send_rejected_queue_full = 0;
+    uint64_t send_rejected_closed = 0;
     uint64_t send_errors = 0;
     uint64_t datagrams_acknowledged = 0;
     uint64_t datagrams_lost = 0;
@@ -76,9 +78,9 @@ struct SessionStatistics
     uint64_t stream_chunks_received = 0;
     uint64_t stream_bytes_sent = 0;
     uint64_t stream_sends = 0; // Accepted Stream::Send calls (messages, if one per call).
-    uint64_t stream_send_rejected_size = 0;
-    uint64_t stream_send_rejected_queue = 0;
-    uint64_t stream_send_rejected_state = 0;
+    uint64_t stream_send_rejected_too_large = 0;
+    uint64_t stream_send_rejected_queue_full = 0;
+    uint64_t stream_send_rejected_closed = 0;
     uint64_t stream_send_errors = 0;
     uint64_t stream_queued_bytes = 0; // Gauge: accepted, not yet completed by MsQuic.
 };
@@ -89,9 +91,9 @@ struct StreamStatistics
     uint64_t chunks_received = 0;
     uint64_t bytes_sent = 0;
     uint64_t sends = 0;
-    uint64_t send_rejected_size = 0;
-    uint64_t send_rejected_queue = 0;
-    uint64_t send_rejected_state = 0;
+    uint64_t send_rejected_too_large = 0;
+    uint64_t send_rejected_queue_full = 0;
+    uint64_t send_rejected_closed = 0;
     uint64_t send_errors = 0;
     uint64_t queued_bytes = 0;
     uint64_t callback_errors = 0;

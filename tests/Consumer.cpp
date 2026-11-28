@@ -1,7 +1,6 @@
 #include <libwt/Server.hpp>
 #include <type_traits>
 
-static_assert(std::is_same_v<libwt::Statistics, libwt::ServerStatistics>);
 static_assert(std::is_same_v<decltype(std::declval<libwt::Session>().GetStatistics()),
                              libwt::SessionStatistics>);
 

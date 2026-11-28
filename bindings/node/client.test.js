@@ -168,7 +168,7 @@ test('datagram echo', async (t) => {
   const max = cs.datagrams.maxDatagramSize;
   assert.ok(max > 0);
   assert.equal(cs.send(Buffer.alloc(max)), 'accepted');
-  assert.equal(cs.send(Buffer.alloc(max + 1)), 'size');
+  assert.equal(cs.send(Buffer.alloc(max + 1)), 'too-large');
   cs.close();
   assert.equal(cs.datagrams.maxDatagramSize, 0);
 });

@@ -36,7 +36,7 @@ class Client
     // application; Close waits for all callbacks (do not call it from one).
     bool Connect(std::string &error);
     void Close();
-    ServerStatistics GetStatistics() const;
+    EndpointStatistics GetStatistics() const;
 
   private:
     struct Impl;

@@ -17,9 +17,9 @@ struct DatagramCounters
     std::atomic<uint64_t> bytes_received{0};
     std::atomic<uint64_t> datagrams_sent{0};
     std::atomic<uint64_t> bytes_sent{0};
-    std::atomic<uint64_t> send_rejected_size{0};
-    std::atomic<uint64_t> send_rejected_queue{0};
-    std::atomic<uint64_t> send_rejected_state{0};
+    std::atomic<uint64_t> send_rejected_too_large{0};
+    std::atomic<uint64_t> send_rejected_queue_full{0};
+    std::atomic<uint64_t> send_rejected_closed{0};
     std::atomic<uint64_t> send_errors{0};
     std::atomic<uint64_t> datagrams_acknowledged{0};
     std::atomic<uint64_t> datagrams_lost{0};
@@ -32,24 +32,24 @@ struct DatagramCounters
         bytes_received += size;
     }
 
-    void RecordSend(DatagramResult result, size_t size)
+    void RecordSend(SendResult result, size_t size)
     {
         switch (result)
         {
-        case DatagramResult::Accepted:
+        case SendResult::Accepted:
             ++datagrams_sent;
             bytes_sent += size;
             break;
-        case DatagramResult::Size:
-            ++send_rejected_size;
+        case SendResult::TooLarge:
+            ++send_rejected_too_large;
             break;
-        case DatagramResult::Queue:
-            ++send_rejected_queue;
+        case SendResult::QueueFull:
+            ++send_rejected_queue_full;
             break;
-        case DatagramResult::State:
-            ++send_rejected_state;
+        case SendResult::Closed:
+            ++send_rejected_closed;
             break;
-        case DatagramResult::Error:
+        case SendResult::Error:
             ++send_errors;
             break;
         }
@@ -79,9 +79,9 @@ struct DatagramCounters
         result.bytes_received = bytes_received.load(std::memory_order_relaxed);
         result.datagrams_sent = datagrams_sent.load(std::memory_order_relaxed);
         result.bytes_sent = bytes_sent.load(std::memory_order_relaxed);
-        result.send_rejected_size = send_rejected_size.load(std::memory_order_relaxed);
-        result.send_rejected_queue = send_rejected_queue.load(std::memory_order_relaxed);
-        result.send_rejected_state = send_rejected_state.load(std::memory_order_relaxed);
+        result.send_rejected_too_large = send_rejected_too_large.load(std::memory_order_relaxed);
+        result.send_rejected_queue_full = send_rejected_queue_full.load(std::memory_order_relaxed);
+        result.send_rejected_closed = send_rejected_closed.load(std::memory_order_relaxed);
         result.send_errors = send_errors.load(std::memory_order_relaxed);
         result.datagrams_acknowledged = datagrams_acknowledged.load(std::memory_order_relaxed);
         result.datagrams_lost = datagrams_lost.load(std::memory_order_relaxed);
@@ -97,9 +97,9 @@ struct StreamTrafficCounters
     std::atomic<uint64_t> chunks_received{0};
     std::atomic<uint64_t> bytes_sent{0};
     std::atomic<uint64_t> sends{0};
-    std::atomic<uint64_t> send_rejected_size{0};
-    std::atomic<uint64_t> send_rejected_queue{0};
-    std::atomic<uint64_t> send_rejected_state{0};
+    std::atomic<uint64_t> send_rejected_too_large{0};
+    std::atomic<uint64_t> send_rejected_queue_full{0};
+    std::atomic<uint64_t> send_rejected_closed{0};
     std::atomic<uint64_t> send_errors{0};
     std::atomic<uint64_t> queued_bytes{0};
 
@@ -108,24 +108,24 @@ struct StreamTrafficCounters
         ++chunks_received;
         bytes_received += size;
     }
-    void RecordSend(DatagramResult result, size_t size)
+    void RecordSend(SendResult result, size_t size)
     {
         switch (result)
         {
-        case DatagramResult::Accepted:
+        case SendResult::Accepted:
             ++sends;
             bytes_sent += size;
             break;
-        case DatagramResult::Size:
-            ++send_rejected_size;
+        case SendResult::TooLarge:
+            ++send_rejected_too_large;
             break;
-        case DatagramResult::Queue:
-            ++send_rejected_queue;
+        case SendResult::QueueFull:
+            ++send_rejected_queue_full;
             break;
-        case DatagramResult::State:
-            ++send_rejected_state;
+        case SendResult::Closed:
+            ++send_rejected_closed;
             break;
-        case DatagramResult::Error:
+        case SendResult::Error:
             ++send_errors;
             break;
         }
@@ -153,9 +153,9 @@ struct StreamTotals
         r.stream_chunks_received = traffic.chunks_received.load(o);
         r.stream_bytes_sent = traffic.bytes_sent.load(o);
         r.stream_sends = traffic.sends.load(o);
-        r.stream_send_rejected_size = traffic.send_rejected_size.load(o);
-        r.stream_send_rejected_queue = traffic.send_rejected_queue.load(o);
-        r.stream_send_rejected_state = traffic.send_rejected_state.load(o);
+        r.stream_send_rejected_too_large = traffic.send_rejected_too_large.load(o);
+        r.stream_send_rejected_queue_full = traffic.send_rejected_queue_full.load(o);
+        r.stream_send_rejected_closed = traffic.send_rejected_closed.load(o);
         r.stream_send_errors = traffic.send_errors.load(o);
         r.stream_queued_bytes = traffic.queued_bytes.load(o);
     }
@@ -172,9 +172,9 @@ struct StreamCounters : StreamTrafficCounters
         r.chunks_received = chunks_received.load(o);
         r.bytes_sent = bytes_sent.load(o);
         r.sends = sends.load(o);
-        r.send_rejected_size = send_rejected_size.load(o);
-        r.send_rejected_queue = send_rejected_queue.load(o);
-        r.send_rejected_state = send_rejected_state.load(o);
+        r.send_rejected_too_large = send_rejected_too_large.load(o);
+        r.send_rejected_queue_full = send_rejected_queue_full.load(o);
+        r.send_rejected_closed = send_rejected_closed.load(o);
         r.send_errors = send_errors.load(o);
         r.queued_bytes = queued_bytes.load(o);
         r.callback_errors = callback_errors.load(o);
@@ -198,9 +198,9 @@ struct ServerCounters : DatagramCounters, StreamTotals
     std::atomic<uint64_t> certificate_reloads{0};
     std::atomic<uint64_t> certificate_reload_errors{0};
 
-    ServerStatistics Snapshot() const
+    EndpointStatistics Snapshot() const
     {
-        ServerStatistics result;
+        EndpointStatistics result;
         result.connections_accepted = connections_accepted.load(std::memory_order_relaxed);
         result.connections_rejected = connections_rejected.load(std::memory_order_relaxed);
         result.connections_connected = connections_connected.load(std::memory_order_relaxed);

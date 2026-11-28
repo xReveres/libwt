@@ -28,27 +28,27 @@ StreamStatistics Stream::GetStatistics() const
 {
     return impl_->counters.Snapshot();
 }
-StreamSendResult Stream::Finish()
+SendResult Stream::Finish()
 {
     return Send(nullptr, 0, true);
 }
 
-StreamSendResult Stream::Send(const void *data, size_t size, bool fin)
+SendResult Stream::Send(const void *data, size_t size, bool fin)
 {
     auto &s = *impl_;
-    auto result = StreamSendResult::Accepted;
+    auto result = SendResult::Accepted;
     {
         std::lock_guard<std::recursive_mutex> lock(s.mutex);
         if (!data && size)
-            result = StreamSendResult::Error;
+            result = SendResult::Error;
         else if (s.closed || !s.handle || !s.send_open)
-            result = StreamSendResult::State;
+            result = SendResult::Closed;
         else if (size > s.queue_limit)
-            result = StreamSendResult::Size;
+            result = SendResult::TooLarge;
         else if (size > s.queue_limit - s.counters.queued_bytes)
         {
             s.blocked = true;
-            result = StreamSendResult::Queue;
+            result = SendResult::QueueFull;
         }
         else if (size || fin)
         {
@@ -66,10 +66,10 @@ StreamSendResult Stream::Send(const void *data, size_t size, bool fin)
                 if (QUIC_FAILED(status))
                 {
                     s.Traffic([&](auto &c) { c.queued_bytes -= size; });
-                    result = status == QUIC_STATUS_OUT_OF_MEMORY ? StreamSendResult::Queue
+                    result = status == QUIC_STATUS_OUT_OF_MEMORY ? SendResult::QueueFull
                              : status == QUIC_STATUS_INVALID_STATE || status == QUIC_STATUS_ABORTED
-                                 ? StreamSendResult::State
-                                 : StreamSendResult::Error;
+                                 ? SendResult::Closed
+                                 : SendResult::Error;
                 }
                 else
                 {
@@ -79,7 +79,7 @@ StreamSendResult Stream::Send(const void *data, size_t size, bool fin)
             }
             catch (...)
             {
-                result = StreamSendResult::Error;
+                result = SendResult::Error;
             }
         }
     }

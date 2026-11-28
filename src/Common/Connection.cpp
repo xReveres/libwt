@@ -14,10 +14,6 @@ uint64_t Session::Id() const
 {
     return impl_->id;
 }
-bool Session::SendDatagram(const void *data, size_t size)
-{
-    return TrySendDatagram(data, size) == DatagramResult::Accepted;
-}
 SessionStatistics Session::GetStatistics() const
 {
     return impl_->counters->Snapshot();
@@ -61,7 +57,7 @@ ProtocolVersion Session::GetProtocolVersion() const
 {
     return impl_->version;
 }
-DatagramResult Session::TrySendDatagram(const void *data, size_t size)
+SendResult Session::SendDatagram(const void *data, size_t size)
 {
     const auto result = impl_->send(data, size);
     impl_->counters->RecordSend(result, size);
@@ -262,20 +258,20 @@ std::optional<size_t> detail::Endpoint::Connection::DatagramLimitLocked(uint64_t
     return std::min(maximum > header ? maximum - header : 0, MaxDatagramPayloadBytes);
 }
 
-DatagramResult
+SendResult
 detail::Endpoint::Connection::SendDatagram(uint64_t id, const void *data, size_t size,
                                        const std::shared_ptr<detail::SessionCounters> &counters)
 {
     if (!data && size)
-        return DatagramResult::Error;
+        return SendResult::Error;
     std::lock_guard<std::mutex> lock(send_mutex);
     const auto limit = DatagramLimitLocked(id);
     if (!limit)
-        return DatagramResult::State;
+        return SendResult::Closed;
     if (size > *limit)
-        return DatagramResult::Size;
+        return SendResult::TooLarge;
     if (pending_sends >= MaxPendingSends)
-        return DatagramResult::Queue;
+        return SendResult::QueueFull;
     try
     {
         Bytes bytes;
@@ -296,19 +292,19 @@ detail::Endpoint::Connection::SendDatagram(uint64_t id, const void *data, size_t
             // current datagram size limit as INVALID_PARAMETER, including
             // when DATAGRAM_STATE_CHANGED preceded callback installation.
             if (status == QUIC_STATUS_INVALID_PARAMETER)
-                return DatagramResult::Size;
+                return SendResult::TooLarge;
             if (status == QUIC_STATUS_INVALID_STATE || status == QUIC_STATUS_ABORTED)
-                return DatagramResult::State;
+                return SendResult::Closed;
             if (status == QUIC_STATUS_OUT_OF_MEMORY)
-                return DatagramResult::Queue;
-            return DatagramResult::Error;
+                return SendResult::QueueFull;
+            return SendResult::Error;
         }
         buffer.release();
-        return DatagramResult::Accepted;
+        return SendResult::Accepted;
     }
     catch (...)
     {
-        return DatagramResult::Error;
+        return SendResult::Error;
     }
 }
 
@@ -416,7 +412,7 @@ SessionPtr detail::Endpoint::Connection::NewSession(Request incoming)
     {
         auto connection = weak.lock();
         return connection ? connection->SendDatagram(id, data, size, session_counters)
-                          : DatagramResult::State;
+                          : SendResult::Closed;
     };
     state->transport = [weak, id]
     {
@@ -472,6 +468,11 @@ void detail::Endpoint::Connection::Publish(const SessionPtr &opened)
         std::lock_guard<std::mutex> lock(send_mutex);
         session_published = true;
     }
+    static constexpr const char *Accepted[] = {"CONNECT accepted, protocol draft-02",
+                                               "CONNECT accepted, protocol draft-07",
+                                               "CONNECT accepted, protocol draft-14"};
+    owner.Log(LogLevel::Info, Accepted[static_cast<int>(opened->GetProtocolVersion())],
+              opened->Id());
     const auto &on_session = owner.Config().on_session;
     if (!on_session)
         return;
@@ -635,6 +636,9 @@ StreamPtr detail::Endpoint::Connection::OpenStream(uint64_t id, bool bidirection
         app.closed = true;
         return nullptr;
     }
+    owner.Log(LogLevel::Debug, bidirectional ? "bidirectional stream opened"
+                                             : "unidirectional stream opened",
+              id);
     app.Totals(
         [](auto &c)
         {
@@ -704,6 +708,9 @@ void detail::Endpoint::Connection::AcceptStream(Stream &stream, uint64_t session
     stream.app->impl_->handle = stream.handle;
     stream.app->impl_->id = stream.id;
     stream.input.erase(stream.input.begin(), stream.input.begin() + header_bytes);
+    owner.Log(LogLevel::Debug, bidirectional ? "bidirectional stream started by peer"
+                                             : "unidirectional stream started by peer",
+              current->Id(), stream.id);
     stream.app->impl_->Totals(
         [](auto &c)
         {
@@ -761,6 +768,7 @@ void detail::Endpoint::Connection::CloseAppStream(Stream &stream)
         handler = std::move(a.event_handler);
         data = std::move(a.data_handler);
     }
+    owner.Log(LogLevel::Debug, "stream ended", a.session_id, a.id);
     a.Totals(
         [](auto &c)
         {
@@ -935,6 +943,7 @@ QUIC_STATUS detail::Endpoint::Connection::OnEvent(QUIC_CONNECTION_EVENT &event)
         max_datagram = event.DATAGRAM_STATE_CHANGED.SendEnabled
                            ? event.DATAGRAM_STATE_CHANGED.MaxSendLength
                            : 0;
+        owner.Log(LogLevel::Debug, "datagram size limit changed", {}, max_datagram);
         break;
     case QUIC_CONNECTION_EVENT_DATAGRAM_RECEIVED:
     {

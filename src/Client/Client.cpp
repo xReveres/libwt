@@ -153,7 +153,7 @@ void Client::Close()
 {
     impl_->Close();
 }
-ServerStatistics Client::GetStatistics() const
+EndpointStatistics Client::GetStatistics() const
 {
     return impl_->counters->Snapshot();
 }

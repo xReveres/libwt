@@ -20,22 +20,23 @@ struct Endpoint;
 }
 using SessionPtr = std::shared_ptr<Session>;
 using StreamPtr = std::shared_ptr<Stream>;
-enum class DatagramResult
+enum class SendResult
 {
     Accepted,
-    Size,
-    Queue,
-    State,
+    TooLarge,
+    QueueFull,
+    Closed,
     Error
 };
-// Stream sends reuse the datagram reasons: Size = larger than the whole stream send
-// queue, Queue = would exceed it now (wait for StreamEventType::Drained), State =
-// stream/session closed, finished, reset, receive-only or stopped by the peer.
-using StreamSendResult = DatagramResult;
+// Result of Session::SendDatagram, Stream::Send and Stream::Finish. Accepted is not an ACK.
+// TooLarge: a datagram above MaxDatagramSize, or a stream send larger than the whole stream
+// send queue. QueueFull: would exceed the queue now (for streams, wait for
+// StreamEventType::Drained). Closed: session or stream closed, finished, reset, receive-only
+// or stopped by the peer. Error: transport failure.
 
 enum class StreamEventType
 {
-    Drained,     // Send queue fell to half its limit after a Queue rejection.
+    Drained,     // Send queue fell to half its limit after a QueueFull rejection.
     Finished,    // Peer sent FIN; every byte before it was delivered to the data handler.
     Reset,       // Peer reset its send side (RESET_STREAM); no more data will arrive.
     StopSending, // Peer sent STOP_SENDING; the library reset the local send side.
@@ -88,10 +89,13 @@ struct Request
     uint16_t peer_port = 0;
 };
 
+// Threshold in EndpointConfig::log_level: records at this level or more severe are delivered.
 enum class LogLevel
 {
+    Error,
     Warning,
-    Error
+    Info,
+    Debug
 };
 
 struct LogRecord
@@ -126,6 +130,8 @@ struct EndpointConfig
     // Called once per session, with the first cause that ended it.
     std::function<void(const SessionPtr &, const SessionCloseInfo &)> on_close;
     std::function<void(const LogRecord &)> on_log;
+    // Records less severe than this are dropped before their message is built.
+    LogLevel log_level = LogLevel::Warning;
 };
 
 // A WebTransport stream: an ordered, reliable byte stream with no message
@@ -149,8 +155,8 @@ class Stream
     bool IsLocal() const; // Opened by this side (server or client).
     // Copies and queues data; Accepted is not an acknowledgement. fin=true finishes
     // the send side after the data. Send on a peer-opened unidirectional stream fails.
-    StreamSendResult Send(const void *data, size_t size, bool fin = false);
-    StreamSendResult Finish();
+    SendResult Send(const void *data, size_t size, bool fin = false);
+    SendResult Finish();
     // Abruptly ends the send side (RESET_STREAM) / asks the peer to stop (STOP_SENDING).
     void Reset(uint32_t error_code = 0);
     void StopSending(uint32_t error_code = 0);
@@ -183,12 +189,10 @@ class Session
     // HTTP/3 GOAWAY); the session stays usable until it is closed.
     using DrainHandler = std::function<void(Session &)>;
     ~Session();
-    // Thread-safe, nonblocking. False means closed, too large, or queue full.
-    // True means queued, not acknowledged. The library copies the payload.
-    bool SendDatagram(const void *data, size_t size);
-    // Same operation with a reason for immediate rejection. Accepted is not an ACK.
-    DatagramResult TrySendDatagram(const void *data, size_t size);
-    // Largest size TrySendDatagram accepts now; 0 when datagrams are unavailable or the
+    // Thread-safe, nonblocking. The library copies the payload. Accepted means queued,
+    // not acknowledged; otherwise the result is the reason for the immediate rejection.
+    SendResult SendDatagram(const void *data, size_t size);
+    // Largest size SendDatagram accepts now; 0 when datagrams are unavailable or the
     // session is closed. Thread-safe; may change during the session (PMTU, datagram state).
     size_t MaxDatagramSize() const;
     // Sends CLOSE_WEBTRANSPORT_SESSION and FIN; the session is closed for the application at

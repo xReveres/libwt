@@ -143,6 +143,10 @@ void detail::Endpoint::Connection::Process(Stream &stream)
                     return;
                 }
                 settings_received = true;
+                owner.Log(LogLevel::Debug,
+                          peer_settings.datagrams ? "peer SETTINGS with datagrams, version mask"
+                                                  : "peer SETTINGS without datagrams, version mask",
+                          {}, peer_settings.versions);
                 if (client)
                 {
                     if (!peer_settings.datagrams || !peer_settings.versions)

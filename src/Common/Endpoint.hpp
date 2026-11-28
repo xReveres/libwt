@@ -29,7 +29,7 @@ struct Session::Impl
     bool draining = false; // Guarded by handler_mutex.
     bool closed = false;
     std::optional<SessionCloseInfo> close_info; // Guarded by handler_mutex.
-    std::function<DatagramResult(const void *, size_t)> send;
+    std::function<SendResult(const void *, size_t)> send;
     std::function<void(uint32_t, std::string)> close;
     std::function<void()> drain;
     std::function<TransportStatistics()> transport;
@@ -161,7 +161,7 @@ struct Endpoint
         // Largest datagram payload session id can send now; nullopt when it cannot
         // send datagrams at all. Caller holds send_mutex.
         std::optional<size_t> DatagramLimitLocked(uint64_t id) const;
-        DatagramResult SendDatagram(uint64_t id, const void *data, size_t size,
+        SendResult SendDatagram(uint64_t id, const void *data, size_t size,
                                     const std::shared_ptr<detail::SessionCounters> &counters);
         bool Send(Stream &stream, Bytes bytes, QUIC_SEND_FLAGS flags = QUIC_SEND_FLAG_NONE);
         // Records cause unless an earlier one exists, then ends the session (on_close).

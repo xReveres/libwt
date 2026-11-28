@@ -44,13 +44,14 @@ int main(int argc, char **argv)
                 if (!sampled.exchange(true))
                 {
                     const auto transport = active.GetTransportStatistics();
-                    const auto result = active.TrySendDatagram(data, 70000);
+                    const auto result = active.SendDatagram(data, 70000);
                     std::cout << "SAMPLE available=" << transport.available
                               << " received=" << active.GetStatistics().datagrams_received
-                              << " oversize=" << (result == libwt::DatagramResult::Size)
+                              << " oversize=" << (result == libwt::SendResult::TooLarge)
                               << std::endl;
                 }
-                std::cout << "DATAGRAM " << size << " queued=" << active.SendDatagram(data, size)
+                std::cout << "DATAGRAM " << size << " queued="
+                          << (active.SendDatagram(data, size) == libwt::SendResult::Accepted)
                           << std::endl;
             });
         // Streams are byte streams: echo bytes as they arrive and mirror FIN. A client
@@ -108,14 +109,14 @@ int main(int argc, char **argv)
               << " rejected=" << statistics.sessions_rejected
               << " active_sessions=" << statistics.active_sessions
               << " active_connections=" << statistics.active_connections
-              << " oversize=" << statistics.send_rejected_size
+              << " oversize=" << statistics.send_rejected_too_large
               << " streams=" << statistics.streams_accepted
               << " stream_bytes=" << statistics.stream_bytes_received
               << " active_streams=" << statistics.active_streams << '\n';
     if (!sampled || !statistics.datagrams_received || !statistics.datagrams_sent ||
         !statistics.sessions_accepted || !statistics.sessions_rejected ||
         statistics.active_sessions || statistics.active_connections ||
-        !statistics.send_rejected_size || statistics.active_streams ||
+        !statistics.send_rejected_too_large || statistics.active_streams ||
         statistics.sessions_accepted != statistics.sessions_closed ||
         statistics.connections_accepted != statistics.connections_closed)
         return 4;
@@ -123,7 +124,7 @@ int main(int argc, char **argv)
     server.Stop();
     for (const auto &session : retained)
     {
-        if (session->SendDatagram("closed", 6))
+        if (session->SendDatagram("closed", 6) == libwt::SendResult::Accepted)
             return 3;
         if (session->GetTransportStatistics().available)
             return 5;

@@ -6,8 +6,9 @@ namespace libwt::detail
 void Endpoint::Log(LogLevel level, std::string_view message, std::optional<uint64_t> session_id,
                    std::optional<uint64_t> error_code) noexcept
 {
-    const auto &on_log = Config().on_log;
-    if (!on_log)
+    const auto &config = Config();
+    const auto &on_log = config.on_log;
+    if (!on_log || level > config.log_level)
         return;
     try
     {

@@ -126,6 +126,8 @@ test('numeric configuration validates boundaries and reads each getter once', ()
   }
   new Server(config).stop();
   for (const name of Object.keys(values)) assert.equal(reads.get(name), 1, name);
+  assert.throws(() => new Server({ logLevel: 'trace' }), /logLevel/);
+  for (const level of ['error', 'warning', 'info', 'debug']) new Server({ logLevel: level }).stop();
   assert.throws(() => new Server({ maxConnections: 65537 }), /maxConnections/);
   assert.throws(() => new Server({ maxPendingDatagrams: 65537 }), /maxPendingDatagrams/);
 });
@@ -229,9 +231,9 @@ test('stream configuration bounds and API shape', () => {
     'stream_chunks_received',
     'stream_bytes_sent',
     'stream_sends',
-    'stream_send_rejected_size',
-    'stream_send_rejected_queue',
-    'stream_send_rejected_state',
+    'stream_send_rejected_too_large',
+    'stream_send_rejected_queue_full',
+    'stream_send_rejected_closed',
     'stream_send_errors',
     'stream_queued_bytes',
   ])

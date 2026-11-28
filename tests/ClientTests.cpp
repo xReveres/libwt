@@ -133,6 +133,9 @@ struct Fixture
     uint32_t idle_ms = 30000;
     bool close_on_drain = false; // The client closes with (3, "done") when asked to drain.
     uint16_t port = 0;
+    std::string bind_address = "127.0.0.1";
+    LogLevel server_log_level = LogLevel::Warning;
+    std::vector<LogRecord> server_logs; // Guarded by ev.m.
     std::unique_ptr<Server> server;
     std::unique_ptr<Client> client;
 
@@ -150,11 +153,13 @@ struct Fixture
         if (!port)
             return false;
         ServerConfig c;
-        c.bind_address = "127.0.0.1";
+        c.bind_address = bind_address;
         c.port = port;
         c.certificate_file = g_cert;
         c.private_key_file = g_key;
+        c.log_level = server_log_level;
         Events *e = &ev;
+        c.on_log = [this, e](const LogRecord &r) { Update(*e, [&] { server_logs.push_back(r); }); };
         c.on_request = [this, e](const Request &r) {
             Update(*e, [&] {
                 e->server_request = r;
@@ -309,6 +314,90 @@ bool TestConnect()
     return true;
 }
 
+// Whether this host can use IPv6 loopback; the IPv6 tests are skipped otherwise.
+bool HasIpv6()
+{
+    int fd = socket(AF_INET6, SOCK_DGRAM, 0);
+    if (fd < 0)
+        return false;
+    sockaddr_in6 addr{};
+    addr.sin6_family = AF_INET6;
+    addr.sin6_addr = in6addr_loopback;
+    const bool ok = bind(fd, reinterpret_cast<sockaddr *>(&addr), sizeof addr) == 0;
+    close(fd);
+    return ok;
+}
+
+// Server on bind_address, client at url_host (a URL host, bracketed for IPv6): a session
+// forms and a datagram round-trips.
+bool ConnectOver(const std::string &bind_address, const std::string &url_host)
+{
+    if (!HasIpv6())
+    {
+        std::fprintf(stderr, "  IPv6 unavailable; skipped\n");
+        return true;
+    }
+    Fixture f;
+    f.bind_address = bind_address;
+    CHECK(f.StartServer());
+    auto config = f.MakeConfig(f.port);
+    config.url = "https://" + url_host + ":" + std::to_string(f.port) + "/chat/room";
+    CHECK(f.Connect(std::move(config)));
+    CHECK(WaitUntil(f.ev, [&] { return f.ev.c_session == 1 && f.ev.s_session == 1; }));
+    SessionPtr s;
+    {
+        std::lock_guard<std::mutex> lock(f.ev.m);
+        s = f.ev.client_session;
+        CHECK(s->GetRequest().authority == url_host + ":" + std::to_string(f.port));
+    }
+    bool got = false;
+    for (int i = 0; i < 5 && !got; ++i)
+    {
+        CHECK(s->SendDatagram("ping", 4) == SendResult::Accepted);
+        got = WaitUntil(f.ev, [&] { return !f.ev.client_datagrams.empty(); }, 1000);
+    }
+    CHECK(got);
+    return true;
+}
+
+bool TestIpv6Loopback()
+{
+    return ConnectOver("::1", "[::1]");
+}
+
+bool TestIpv6DualStack()
+{
+    return ConnectOver("::", "127.0.0.1");
+}
+
+bool TestLogLevels()
+{
+    const auto count = [](Fixture &f, LogLevel level)
+    {
+        std::lock_guard<std::mutex> lock(f.ev.m);
+        size_t n = 0;
+        for (const auto &r : f.server_logs)
+            n += r.level == level;
+        return n;
+    };
+    {
+        Fixture f; // The default threshold, Warning, hides Info and Debug.
+        CHECK(f.Up());
+        f.client->Close();
+        CHECK(WaitUntil(f.ev, [&] { return f.ev.s_close == 1; }));
+        CHECK(count(f, LogLevel::Info) == 0 && count(f, LogLevel::Debug) == 0);
+    }
+    Fixture f;
+    f.server_log_level = LogLevel::Debug;
+    CHECK(f.Up());
+    f.client->Close();
+    CHECK(WaitUntil(f.ev, [&] { return f.ev.s_close == 1; }));
+    f.server->Stop();
+    CHECK(count(f, LogLevel::Info) >= 3); // Listener start and stop, CONNECT accepted.
+    CHECK(count(f, LogLevel::Debug) >= 2); // Peer SETTINGS, datagram limit.
+    return true;
+}
+
 bool TestDatagramEcho()
 {
     Fixture f;
@@ -322,7 +411,7 @@ bool TestDatagramEcho()
     bool got = false;
     for (int i = 0; i < 5 && !got; ++i)
     {
-        CHECK(s->SendDatagram("ping", 4));
+        CHECK(s->SendDatagram("ping", 4) == SendResult::Accepted);
         got = WaitUntil(f.ev, [&] { return !f.ev.client_datagrams.empty(); }, 1000);
     }
     CHECK(got);
@@ -333,8 +422,8 @@ bool TestDatagramEcho()
     const size_t max = s->MaxDatagramSize();
     CHECK(max > 0);
     std::vector<uint8_t> payload(max + 1);
-    CHECK(s->TrySendDatagram(payload.data(), max) == DatagramResult::Accepted);
-    CHECK(s->TrySendDatagram(payload.data(), max + 1) == DatagramResult::Size);
+    CHECK(s->SendDatagram(payload.data(), max) == SendResult::Accepted);
+    CHECK(s->SendDatagram(payload.data(), max + 1) == SendResult::TooLarge);
     s->Close();
     CHECK(s->MaxDatagramSize() == 0);
     return true;
@@ -364,7 +453,7 @@ bool TestClientBidiStream()
                 rec->finished = true;
         });
     });
-    CHECK(st->Send("hello", 5, true) == DatagramResult::Accepted);
+    CHECK(st->Send("hello", 5, true) == SendResult::Accepted);
     CHECK(WaitUntil(f.ev, [&] { return rec->finished; }));
     std::lock_guard<std::mutex> lock(f.ev.m);
     CHECK(rec->data == "hello");
@@ -384,13 +473,13 @@ bool TestServerOpenedStreams()
     Events *e = &f.ev;
     StreamPtr uni = ss->OpenUnidirectionalStream();
     CHECK(uni);
-    CHECK(uni->Send("uni-data", 8, true) == DatagramResult::Accepted);
+    CHECK(uni->Send("uni-data", 8, true) == SendResult::Accepted);
     StreamPtr bidi = ss->OpenBidirectionalStream();
     CHECK(bidi);
     bidi->SetDataHandler([e](Stream &, const uint8_t *d, size_t n) {
         Update(*e, [&] { e->server_bidi_received.append(reinterpret_cast<const char *>(d), n); });
     });
-    CHECK(bidi->Send("bidi-data", 9) == DatagramResult::Accepted);
+    CHECK(bidi->Send("bidi-data", 9) == SendResult::Accepted);
     CHECK(WaitUntil(f.ev, [&] {
         if (f.ev.client_streams.size() != 2)
             return false;
@@ -730,6 +819,9 @@ int main()
     };
     const Test tests[] = {
         {"connect", TestConnect},
+        {"ipv6 loopback", TestIpv6Loopback},
+        {"ipv6 dual-stack", TestIpv6DualStack},
+        {"log levels", TestLogLevels},
         {"datagram echo", TestDatagramEcho},
         {"client bidi stream", TestClientBidiStream},
         {"server-opened streams", TestServerOpenedStreams},

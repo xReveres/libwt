@@ -91,6 +91,7 @@ void Server::Impl::Stop()
         api->ListenerStop(listener);
         api->ListenerClose(listener);
         listener = nullptr;
+        Log(LogLevel::Info, "listener stopped");
     }
     Close();
 }
@@ -134,7 +135,7 @@ void Server::Shutdown(uint32_t timeout_ms, uint32_t code, std::string_view reaso
 {
     impl_->Shutdown(timeout_ms, code, std::string(reason));
 }
-ServerStatistics Server::GetStatistics() const
+EndpointStatistics Server::GetStatistics() const
 {
     return impl_->counters->Snapshot();
 }
@@ -163,6 +164,10 @@ bool Server::Start(std::string &error)
         s.Log(LogLevel::Error, error);
         return false;
     }
+    // "::" listens dual-stack: MsQuic serves IPv4 clients only from an unspecified-family
+    // wildcard (a plain AF_INET6 wildcard fails their handshakes).
+    if (QuicAddrGetFamily(&address) == QUIC_ADDRESS_FAMILY_INET6 && QuicAddrIsWildCard(&address))
+        QuicAddrSetFamily(&address, QUIC_ADDRESS_FAMILY_UNSPEC);
     if (s.Open(error))
         s.configuration =
             s.CreateConfiguration(s.config.certificate_file, s.config.private_key_file, error);
@@ -189,6 +194,7 @@ bool Server::Start(std::string &error)
         s.Log(LogLevel::Error, error);
         return false;
     }
+    s.Log(LogLevel::Info, "listener started", {}, s.config.port);
     error.clear();
     return true;
 }

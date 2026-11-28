@@ -344,7 +344,7 @@ async def case_codes(fx):
         client._quic.reset_stream(d, 0x1234)
         client.transmit()
         assert (await fx.wait("EVENT", id=d, type="Reset"))[0]["code"] == "none"
-        # Client STOP_SENDING on a stream the server is sending on: event plus State sends.
+        # Client STOP_SENDING on a stream the server is sending on: event plus Closed sends.
         e = client.open_bidi(session)
         client.send(e, b"noop 0")
         await fx.wait("STREAM", id=e)
@@ -352,7 +352,7 @@ async def case_codes(fx):
         client.transmit()
         event = (await fx.wait("EVENT", id=e, type="StopSending"))[0]
         assert event["code"] == "11", event
-        assert (await fx.wait("SEND_AFTER_STOP", id=e))[0]["result"] == "State"
+        assert (await fx.wait("SEND_AFTER_STOP", id=e))[0]["result"] == "Closed"
         # Client reset of a unidirectional stream.
         f = client.open_uni(session)
         client.send(f, b"noop 0")
@@ -384,22 +384,22 @@ async def case_send_results(fx):
         client.send(stream, b"queue")
         await until(lambda: stream in client.ended, "queue echo")
         line = (await fx.wait("QUEUE"))[0]
-        assert (line["size"], line["first"], line["second"]) == ("Size", "Accepted", "Queue"), line
+        assert (line["size"], line["first"], line["second"]) == ("TooLarge", "Accepted", "QueueFull"), line
         drained = (await fx.wait("DRAINED"))[0]
-        assert drained["send"] == "Accepted" and drained["after_fin"] == "State", drained
+        assert drained["send"] == "Accepted" and drained["after_fin"] == "Closed", drained
         assert client.received(stream) == b"q" * 60000 + b"d" * 10000
         assert fx.index("QUEUE") < fx.index("EVENT", id=stream, type="Drained")
         client.send(stream, b"", fin=True)
         closed = (await fx.wait("STREAM_CLOSED", id=stream))[0]
         assert closed["tx"] == "70000" and closed["sends"] == "2", closed
-        assert closed["rej_size"] == "1" and closed["rej_queue"] == "1", closed
-        assert closed["rej_state"] == "1" and closed["queued"] == "0", closed
+        assert closed["rej_too_large"] == "1" and closed["rej_queue_full"] == "1", closed
+        assert closed["rej_closed"] == "1" and closed["queued"] == "0", closed
         client.command(session, "close")
         _, stats = await fx.closed(sid)
-        assert stats["rej_size"] == "1" and stats["rej_queue"] == "1", stats
-        assert stats["rej_state"] == "1" and stats["tx"] == "70000", stats
+        assert stats["rej_too_large"] == "1" and stats["rej_queue_full"] == "1", stats
+        assert stats["rej_closed"] == "1" and stats["tx"] == "70000", stats
         check_balanced(stats, expect_opened=0, expect_accepted=1)
-    print("PASS Send results Size/Queue/State, Drained event, send statistics")
+    print("PASS Send results TooLarge/QueueFull/Closed, Drained event, send statistics")
 
 
 async def case_paused(fx):
@@ -446,7 +446,7 @@ async def case_session_close(fx, by_capsule):
         server_bidi, server_uni = client.server_streams(True)[0], client.server_streams(False)[0]
         on_close, stats = await fx.closed(sid)
         assert on_close["closed_events"] == "4", on_close
-        assert on_close["send_after_close"] == "State", on_close
+        assert on_close["send_after_close"] == "Closed", on_close
         assert on_close["open_after_close"] == "null" and on_close["open_uni_after_close"] == "null"
         check_balanced(stats, expect_opened=2, expect_accepted=2)
         events = fx.lines("EVENT", type="Closed", session=sid)
@@ -460,7 +460,7 @@ async def case_session_close(fx, by_capsule):
         if not by_capsule:
             assert CLOSE_CAPSULE_FRAME in client.raw[session], client.raw[session]
     kind = "client CLOSE capsule" if by_capsule else "Session::Close"
-    print(f"PASS {kind}: Closed delivered to every stream before on_close, sends return State")
+    print(f"PASS {kind}: Closed delivered to every stream before on_close, sends return Closed")
 
 
 async def case_foreign_session(fx):
@@ -546,9 +546,9 @@ def check_server_totals(fx, stats):
         "tx",
         "sends",
         "chunks",
-        "rej_size",
-        "rej_queue",
-        "rej_state",
+        "rej_too_large",
+        "rej_queue_full",
+        "rej_closed",
     ):
         total = sum(int(s[key]) for s in sessions)
         assert int(stats[key]) == total, (key, stats, sessions)

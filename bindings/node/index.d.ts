@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events';
 
-export type DatagramResult = 'accepted' | 'size' | 'queue' | 'state' | 'error';
+export type SendResult = 'accepted' | 'too-large' | 'queue-full' | 'closed' | 'error';
 export interface Request {
   readonly authority: string;
   readonly path: string;
@@ -9,7 +9,7 @@ export interface Request {
   readonly peerPort: number;
 }
 export interface LogRecord {
-  level: 'warning' | 'error';
+  level: 'error' | 'warning' | 'info' | 'debug';
   message: string;
   sessionId?: bigint;
 }
@@ -23,6 +23,8 @@ export interface EndpointConfig {
   maxIncomingBidirectionalStreams?: number;
   maxIncomingUnidirectionalStreams?: number;
   streamSendQueueBytes?: number;
+  /** Records less severe than this are not delivered to `'log'` listeners (default 'warning'). */
+  logLevel?: 'error' | 'warning' | 'info' | 'debug';
 }
 export interface Config extends EndpointConfig {
   bindAddress?: string;
@@ -48,7 +50,7 @@ export interface ClientConfig extends EndpointConfig {
   /** When set, the certificate must match one hash; otherwise the system trust store validates. */
   serverCertificateHashes?: CertificateHash[];
 }
-export interface ServerStatistics {
+export interface EndpointStatistics {
   connections_accepted: bigint;
   connections_rejected: bigint;
   connections_connected: bigint;
@@ -63,9 +65,9 @@ export interface ServerStatistics {
   datagrams_ignored: bigint;
   datagrams_sent: bigint;
   bytes_sent: bigint;
-  send_rejected_size: bigint;
-  send_rejected_queue: bigint;
-  send_rejected_state: bigint;
+  send_rejected_too_large: bigint;
+  send_rejected_queue_full: bigint;
+  send_rejected_closed: bigint;
   send_errors: bigint;
   datagrams_acknowledged: bigint;
   datagrams_lost: bigint;
@@ -83,9 +85,9 @@ export interface ServerStatistics {
   stream_chunks_received: bigint;
   stream_bytes_sent: bigint;
   stream_sends: bigint;
-  stream_send_rejected_size: bigint;
-  stream_send_rejected_queue: bigint;
-  stream_send_rejected_state: bigint;
+  stream_send_rejected_too_large: bigint;
+  stream_send_rejected_queue_full: bigint;
+  stream_send_rejected_closed: bigint;
   stream_send_errors: bigint;
   stream_queued_bytes: bigint;
   bridge_dropped_datagrams: bigint;
@@ -96,9 +98,9 @@ export interface SessionStatistics {
   bytes_received: bigint;
   datagrams_sent: bigint;
   bytes_sent: bigint;
-  send_rejected_size: bigint;
-  send_rejected_queue: bigint;
-  send_rejected_state: bigint;
+  send_rejected_too_large: bigint;
+  send_rejected_queue_full: bigint;
+  send_rejected_closed: bigint;
   send_errors: bigint;
   datagrams_acknowledged: bigint;
   datagrams_lost: bigint;
@@ -113,9 +115,9 @@ export interface SessionStatistics {
   stream_chunks_received: bigint;
   stream_bytes_sent: bigint;
   stream_sends: bigint;
-  stream_send_rejected_size: bigint;
-  stream_send_rejected_queue: bigint;
-  stream_send_rejected_state: bigint;
+  stream_send_rejected_too_large: bigint;
+  stream_send_rejected_queue_full: bigint;
+  stream_send_rejected_closed: bigint;
   stream_send_errors: bigint;
   stream_queued_bytes: bigint;
   bridge_dropped_datagrams: bigint;
@@ -125,15 +127,15 @@ export interface StreamStatistics {
   chunks_received: bigint;
   bytes_sent: bigint;
   sends: bigint;
-  send_rejected_size: bigint;
-  send_rejected_queue: bigint;
-  send_rejected_state: bigint;
+  send_rejected_too_large: bigint;
+  send_rejected_queue_full: bigint;
+  send_rejected_closed: bigint;
   send_errors: bigint;
   queued_bytes: bigint;
   callback_errors: bigint;
 }
-export type StreamSendResult = DatagramResult;
-export type Statistics = ServerStatistics;
+export type SendResult = SendResult;
+export type Statistics = EndpointStatistics;
 export interface TransportStatistics {
   available: boolean;
   rtt_us: bigint;
@@ -158,8 +160,8 @@ export class Stream extends EventEmitter {
   readonly bidirectional: boolean;
   /** True when opened by this side (server or client). */
   readonly local: boolean;
-  send(data: Buffer, options?: { fin?: boolean }): StreamSendResult;
-  finish(): StreamSendResult;
+  send(data: Buffer, options?: { fin?: boolean }): SendResult;
+  finish(): SendResult;
   reset(code?: number): void;
   stopSending(code?: number): void;
   getStatistics(): StreamStatistics;
@@ -195,7 +197,7 @@ export class Session extends EventEmitter {
    * change during the session and is 0 once closed or when datagrams are unavailable.
    */
   readonly datagrams: { readonly maxDatagramSize: number };
-  send(data: Buffer): DatagramResult;
+  send(data: Buffer): SendResult;
   /**
    * Sends CLOSE_WEBTRANSPORT_SESSION; 'close' follows when the peer finishes the CONNECT stream
    * or `closeTimeoutMs` passes. Throws RangeError for a `closeCode` outside uint32 and TypeError
@@ -230,7 +232,7 @@ export class Server extends EventEmitter {
   ref(): this;
   unref(): this;
   reloadCertificate(cert: string, key: string): void;
-  statistics(): ServerStatistics;
+  statistics(): EndpointStatistics;
   on(event: 'session', listener: (session: Session) => void): this;
   on(event: 'close', listener: (session: Session) => void): this;
   on(event: 'log', listener: (record: LogRecord) => void): this;
@@ -242,7 +244,7 @@ export class Client extends EventEmitter {
   poll(): void;
   /** Closes the connection; a session that was published emits 'close'. */
   close(): void;
-  statistics(): ServerStatistics;
+  statistics(): EndpointStatistics;
   on(event: 'session', listener: (session: Session) => void): this;
   on(event: 'close', listener: (session: Session) => void): this;
   /** The connection ended without a session (handshake, certificate, rejection, close). */

@@ -97,7 +97,7 @@ struct Native
             client->Close();
         Release();
     }
-    libwt::ServerStatistics Statistics() const
+    libwt::EndpointStatistics Statistics() const
     {
         return server ? server->GetStatistics() : client->GetStatistics();
     }
@@ -305,12 +305,12 @@ napi_value WrapSession(napi_env env, const std::shared_ptr<SessionHandle> &handl
     FIELD(stream_chunks_received);                                                                 \
     FIELD(stream_bytes_sent);                                                                      \
     FIELD(stream_sends);                                                                           \
-    FIELD(stream_send_rejected_size);                                                              \
-    FIELD(stream_send_rejected_queue);                                                             \
-    FIELD(stream_send_rejected_state);                                                             \
+    FIELD(stream_send_rejected_too_large);                                                         \
+    FIELD(stream_send_rejected_queue_full);                                                        \
+    FIELD(stream_send_rejected_closed);                                                            \
     FIELD(stream_send_errors);                                                                     \
     FIELD(stream_queued_bytes);
-napi_value Stats(napi_env env, const libwt::ServerStatistics &s)
+napi_value Stats(napi_env env, const libwt::EndpointStatistics &s)
 {
     auto value = Object(env);
 #define FIELD(name) SetBig(env, value, #name, s.name)
@@ -328,9 +328,9 @@ napi_value Stats(napi_env env, const libwt::ServerStatistics &s)
     FIELD(datagrams_ignored);
     FIELD(datagrams_sent);
     FIELD(bytes_sent);
-    FIELD(send_rejected_size);
-    FIELD(send_rejected_queue);
-    FIELD(send_rejected_state);
+    FIELD(send_rejected_too_large);
+    FIELD(send_rejected_queue_full);
+    FIELD(send_rejected_closed);
     FIELD(send_errors);
     FIELD(datagrams_acknowledged);
     FIELD(datagrams_lost);
@@ -351,9 +351,9 @@ napi_value SessionStatsValue(napi_env env, const libwt::SessionStatistics &s)
     FIELD(bytes_received);
     FIELD(datagrams_sent);
     FIELD(bytes_sent);
-    FIELD(send_rejected_size);
-    FIELD(send_rejected_queue);
-    FIELD(send_rejected_state);
+    FIELD(send_rejected_too_large);
+    FIELD(send_rejected_queue_full);
+    FIELD(send_rejected_closed);
     FIELD(send_errors);
     FIELD(datagrams_acknowledged);
     FIELD(datagrams_lost);
@@ -371,9 +371,9 @@ napi_value StreamStatsValue(napi_env env, const libwt::StreamStatistics &s)
     FIELD(chunks_received);
     FIELD(bytes_sent);
     FIELD(sends);
-    FIELD(send_rejected_size);
-    FIELD(send_rejected_queue);
-    FIELD(send_rejected_state);
+    FIELD(send_rejected_too_large);
+    FIELD(send_rejected_queue_full);
+    FIELD(send_rejected_closed);
     FIELD(send_errors);
     FIELD(queued_bytes);
     FIELD(callback_errors);
@@ -443,9 +443,9 @@ napi_value StreamInfo(napi_env env, const StreamHandle &handle)
     SetBool(env, value, "local", handle.stream->IsLocal());
     return value;
 }
-const char *ResultName(libwt::DatagramResult result)
+const char *ResultName(libwt::SendResult result)
 {
-    static const char *names[] = {"accepted", "size", "queue", "state", "error"};
+    static const char *names[] = {"accepted", "too-large", "queue-full", "closed", "error"};
     return names[static_cast<unsigned>(result)];
 }
 napi_value Guard(napi_env env, const std::function<napi_value()> &run)
@@ -564,6 +564,17 @@ void ParseEndpoint(napi_env env, napi_value config_value, Native *native,
                      static_cast<uint32_t>(config.stream_send_queue_bytes));
     if (!config.stream_send_queue_bytes)
         throw std::invalid_argument("streamSendQueueBytes must be 1..4294967295");
+    const auto level = OptionalText(env, config_value, "logLevel", "warning");
+    if (level == "error")
+        config.log_level = libwt::LogLevel::Error;
+    else if (level == "warning")
+        config.log_level = libwt::LogLevel::Warning;
+    else if (level == "info")
+        config.log_level = libwt::LogLevel::Info;
+    else if (level == "debug")
+        config.log_level = libwt::LogLevel::Debug;
+    else
+        throw std::invalid_argument("logLevel must be 'error', 'warning', 'info' or 'debug'");
 }
 napi_value ConfigObject(napi_env env, napi_callback_info info)
 {
@@ -1006,9 +1017,8 @@ napi_value Poll(napi_env env, napi_callback_info info)
                 else if (event.type == "log")
                 {
                     const auto &record = *event.record;
-                    Set(env, item, "level",
-                        String(env,
-                               record.level == libwt::LogLevel::Warning ? "warning" : "error"));
+                    static constexpr const char *levels[] = {"error", "warning", "info", "debug"};
+                    Set(env, item, "level", String(env, levels[static_cast<int>(record.level)]));
                     Set(env, item, "message", String(env, record.message));
                     if (record.session_id)
                         SetBig(env, item, "sessionId", *record.session_id);
@@ -1085,7 +1095,7 @@ napi_value Send(napi_env env, napi_callback_info info)
                      void *data;
                      size_t size;
                      Check(env, napi_get_buffer_info(env, args[1], &data, &size));
-                     return String(env, ResultName(handle->session->TrySendDatagram(data, size)));
+                     return String(env, ResultName(handle->session->SendDatagram(data, size)));
                  });
 }
 napi_value MaxDatagramSize(napi_env env, napi_callback_info info)

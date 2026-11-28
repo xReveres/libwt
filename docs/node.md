@@ -42,21 +42,22 @@ process.on('SIGTERM', () => server.stop());
 `new Server(config)` requires a configuration object. `start()` requires certificate
 and key paths even though the TypeScript properties are optional for construction.
 
-| Property                            | Default       | Meaning                                                                   |
-| ----------------------------------- | ------------- | ------------------------------------------------------------------------- |
-| `bindAddress`                       | `'127.0.0.1'` | Numeric bind address                                                      |
-| `port`                              | `4433`        | UDP port, integer from 0 to 65535                                         |
-| `certificateFile`, `privateKeyFile` | Empty strings | PEM credentials                                                           |
-| `idleTimeoutMs`                     | `30000`       | Connection idle timeout                                                   |
-| `handshakeTimeoutMs`                | `5000`        | Handshake idle timeout                                                    |
-| `maxConnections`                    | `1024`        | Integer from 1 to 65536                                                   |
-| `maxPendingDatagrams`               | `1024`        | Global native-to-JavaScript datagram queue limit, integer from 1 to 65536 |
-| `maxIncomingBidirectionalStreams`   | `16`          | Concurrent client-opened bidirectional streams per session, 0 to 65535    |
-| `maxIncomingUnidirectionalStreams`  | `16`          | Concurrent client-opened unidirectional streams per session, 0 to 65535   |
-| `streamSendQueueBytes`              | `262144`      | Per-stream bound on accepted-but-unsent bytes, 1 to 4294967295            |
-| `path`                              | `'/echo'`     | Exact request path match                                                  |
-| `origin`                            | Empty string  | Exact Origin match; empty disables this filter                            |
-| `authority`                         | Empty string  | Exact authority match; empty disables this filter                         |
+| Property                            | Default       | Meaning                                                                              |
+| ----------------------------------- | ------------- | ------------------------------------------------------------------------------------ |
+| `bindAddress`                       | `'127.0.0.1'` | Numeric IPv4 or IPv6 address; '::' is dual-stack                                     |
+| `port`                              | `4433`        | UDP port, integer from 0 to 65535                                                    |
+| `certificateFile`, `privateKeyFile` | Empty strings | PEM credentials                                                                      |
+| `idleTimeoutMs`                     | `30000`       | Connection idle timeout                                                              |
+| `handshakeTimeoutMs`                | `5000`        | Handshake idle timeout                                                               |
+| `maxConnections`                    | `1024`        | Integer from 1 to 65536                                                              |
+| `maxPendingDatagrams`               | `1024`        | Global native-to-JavaScript datagram queue limit, integer from 1 to 65536            |
+| `maxIncomingBidirectionalStreams`   | `16`          | Concurrent client-opened bidirectional streams per session, 0 to 65535               |
+| `maxIncomingUnidirectionalStreams`  | `16`          | Concurrent client-opened unidirectional streams per session, 0 to 65535              |
+| `streamSendQueueBytes`              | `262144`      | Per-stream bound on accepted-but-unsent bytes, 1 to 4294967295                       |
+| `logLevel`                          | `'warning'`   | `'error'`, `'warning'`, `'info'` or `'debug'`; less severe records are not delivered |
+| `path`                              | `'/echo'`     | Exact request path match                                                             |
+| `origin`                            | Empty string  | Exact Origin match; empty disables this filter                                       |
+| `authority`                         | Empty string  | Exact authority match; empty disables this filter                                    |
 
 Numeric options must be finite unsigned 32-bit integers, with the additional
 bounds above. Explicit `undefined` values are not treated as omitted options.
@@ -88,13 +89,13 @@ resolution. No other libwt runtime environment variables are read by the binding
 | `ref(): this` / `unref(): this`                     | Whether a started server keeps the process alive (default: yes).                                                                                                                                           |
 | `poll(): void`                                      | Drains pending events synchronously. Also useful after failed startup, when nothing was started.                                                                                                           |
 | `reloadCertificate(cert, key): void`                | Transactional rotation; throws on failure. Existing sessions remain open.                                                                                                                                  |
-| `statistics(): ServerStatistics`                    | Native totals plus `bridge_dropped_datagrams` and `bridge_dropped_logs`.                                                                                                                                   |
+| `statistics(): EndpointStatistics`                  | Native totals plus `bridge_dropped_datagrams` and `bridge_dropped_logs`.                                                                                                                                   |
 
-| Event       | Argument                         | When emitted                                                  |
-| ----------- | -------------------------------- | ------------------------------------------------------------- |
-| `'session'` | `Session`                        | An accepted session is published                              |
-| `'close'`   | The same `Session`               | That session ends, after its own close event                  |
-| `'log'`     | `{ level, message, sessionId? }` | Native warning or error; `sessionId` is a bigint when present |
+| Event       | Argument                         | When emitted                                                                   |
+| ----------- | -------------------------------- | ------------------------------------------------------------------------------ |
+| `'session'` | `Session`                        | An accepted session is published                                               |
+| `'close'`   | The same `Session`               | That session ends, after its own close event                                   |
+| `'log'`     | `{ level, message, sessionId? }` | Native log record at or above `logLevel`; `sessionId` is a bigint when present |
 
 The server's `'close'` event is a **session close notification**, not a separate
 server-stopped event. Datagram events belong to sessions. Internal `handle` and
@@ -118,19 +119,19 @@ bounds as the server table above, plus these `ClientConfig` fields:
 an out-of-range number. `connect()` throws for a malformed `url` and when a connection
 is already in progress or open.
 
-| Method                           | Behavior                                                                                                                                       |
-| -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `connect(): void`                | Starts connecting; events wake the event loop. Throws as described above.                                                                      |
-| `poll(): void`                   | Drains pending events synchronously.                                                                                                           |
-| `close(): void`                  | Closes the connection and delivers pending events. A published session emits its `'close'`; closing before a session exists emits `'failure'`. |
-| `statistics(): ServerStatistics` | Same counters as `Server.statistics()`, including `bridge_dropped_datagrams` and `bridge_dropped_logs`.                                        |
+| Method                             | Behavior                                                                                                                                       |
+| ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `connect(): void`                  | Starts connecting; events wake the event loop. Throws as described above.                                                                      |
+| `poll(): void`                     | Drains pending events synchronously.                                                                                                           |
+| `close(): void`                    | Closes the connection and delivers pending events. A published session emits its `'close'`; closing before a session exists emits `'failure'`. |
+| `statistics(): EndpointStatistics` | Same counters as `Server.statistics()`, including `bridge_dropped_datagrams` and `bridge_dropped_logs`.                                        |
 
 | Event       | Argument                         | When emitted                                                                                                                            |
 | ----------- | -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
 | `'session'` | `Session`                        | The session is established                                                                                                              |
 | `'close'`   | `Session`                        | That session ends                                                                                                                       |
 | `'failure'` | `reason: string`                 | The connection ended without a session: handshake, certificate, SETTINGS, a non-200 response such as 403, or `close()` before a session |
-| `'log'`     | `{ level, message, sessionId? }` | Native warning or error                                                                                                                 |
+| `'log'`     | `{ level, message, sessionId? }` | Native log record at or above `logLevel`                                                                                                |
 
 The event-loop reference taken by `connect()` is dropped by itself after `'failure'` or the session's
 `'close'`, so a client process can exit once the connection has ended. `stream.local`
@@ -201,7 +202,7 @@ Instances are created by libwt; `new Session()` is unsupported. `Session` extend
 | `request: Request`                           | Read-only frozen metadata: `authority`, `path`, `origin`, `peerAddress` strings and `peerPort` number                                                                                     |
 | `protocolVersion: string`                    | Negotiated WebTransport draft: `draft02`, `draft07` or `draft14`                                                                                                                          |
 | `closed: boolean`                            | Native close state; can become true before the queued close event is delivered                                                                                                            |
-| `send(data: Buffer): DatagramResult`         | Copies and queues a payload; accepts a Node `Buffer`                                                                                                                                      |
+| `send(data: Buffer): SendResult`             | Copies and queues a payload; accepts a Node `Buffer`                                                                                                                                      |
 | `datagrams.maxDatagramSize: number`          | Largest payload `send()` accepts now; may change during the session, 0 when closed or datagrams unavailable                                                                               |
 | `close({ closeCode?, reason? }): void`       | Sends CLOSE_WEBTRANSPORT_SESSION and FIN; harmless after close. `closeCode` is a uint32 (`RangeError` otherwise, default 0), `reason` a string (`TypeError` otherwise), cut to 1024 bytes |
 | `drain(): void`                              | Sends DRAIN_WEBTRANSPORT_SESSION: asks the peer to end the session; the session stays open                                                                                                |
@@ -209,7 +210,7 @@ Instances are created by libwt; `new Session()` is unsupported. `Session` extend
 | `statistics(): SessionStatistics`            | Native counters plus this session's `bridge_dropped_datagrams`                                                                                                                            |
 | `transportStatistics(): TransportStatistics` | Live sample with an `available` flag                                                                                                                                                      |
 
-`send()` returns `'accepted'`, `'size'`, `'queue'`, `'state'`, or `'error'`, matching
+`send()` returns `'accepted'`, `'too-large'`, `'queue-full'`, `'closed'`, or `'error'`, matching
 the [C++ send outcomes](api.md#session-operations). Invalid arguments throw.
 `'accepted'` does not confirm delivery. `maxPendingDatagrams` controls incoming
 bridge events, not this outgoing queue.
@@ -225,7 +226,7 @@ transportError? }`. `cause` is `'local'`, `'peer'`, `'peer-stream-ended'`, `'idl
 `'peer'`; `transportError` is a bigint for transport and protocol causes. The endpoint option
 `closeTimeoutMs` (default 1000) bounds the wait for the peer's FIN after `close()`.
 Retained sessions keep their metadata and counters after shutdown. Sends after
-close normally return `'state'`; transport samples report `available: false`.
+close normally return `'closed'`; transport samples report `available: false`.
 
 ## Stream
 
@@ -233,25 +234,25 @@ Instances come from `session.on('stream')` or the open methods. `Stream` extends
 `EventEmitter`; semantics follow the [C++ `Stream`](api.md). A stream is an ordered,
 reliable byte stream with no message boundaries: chunk boundaries of `'data'` are arbitrary.
 
-| Member                                           | Meaning                                                                                                                                                                        |
-| ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `id: bigint \| null`                             | QUIC stream id; `null` until MsQuic starts a locally opened stream, then refreshed on access                                                                                   |
-| `sessionId: bigint`                              | Owning session's `id`                                                                                                                                                          |
-| `bidirectional`, `local: boolean`                | `local` is true for streams opened by this endpoint (server or client)                                                                                                         |
-| `send(data: Buffer, { fin }?): StreamSendResult` | Copies and queues bytes; `fin: true` finishes the send side. `'accepted'`, `'size'` (larger than `streamSendQueueBytes`), `'queue'` (wait for `'drain'`), `'state'`, `'error'` |
-| `finish(): StreamSendResult`                     | Sends FIN                                                                                                                                                                      |
-| `reset(code = 0): void`                          | Aborts the send side (RESET_STREAM) with an unsigned 32-bit WebTransport code                                                                                                  |
-| `stopSending(code = 0): void`                    | Asks the peer to stop sending (STOP_SENDING)                                                                                                                                   |
-| `getStatistics(): StreamStatistics`              | Native per-stream counters (`bigint`)                                                                                                                                          |
+| Member                                     | Meaning                                                                                                                                                                                   |
+| ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `id: bigint \| null`                       | QUIC stream id; `null` until MsQuic starts a locally opened stream, then refreshed on access                                                                                              |
+| `sessionId: bigint`                        | Owning session's `id`                                                                                                                                                                     |
+| `bidirectional`, `local: boolean`          | `local` is true for streams opened by this endpoint (server or client)                                                                                                                    |
+| `send(data: Buffer, { fin }?): SendResult` | Copies and queues bytes; `fin: true` finishes the send side. `'accepted'`, `'too-large'` (larger than `streamSendQueueBytes`), `'queue-full'` (wait for `'drain'`), `'closed'`, `'error'` |
+| `finish(): SendResult`                     | Sends FIN                                                                                                                                                                                 |
+| `reset(code = 0): void`                    | Aborts the send side (RESET_STREAM) with an unsigned 32-bit WebTransport code                                                                                                             |
+| `stopSending(code = 0): void`              | Asks the peer to stop sending (STOP_SENDING)                                                                                                                                              |
+| `getStatistics(): StreamStatistics`        | Native per-stream counters (`bigint`)                                                                                                                                                     |
 
 Events: `'data'` (`Buffer`), `'drain'` (send queue fell to half its limit after a
-`'queue'` rejection; repeated notifications before delivery are coalesced), `'finish'`
+`'queue-full'` rejection; repeated notifications before delivery are coalesced), `'finish'`
 (peer FIN, after all its data), `'reset'` and `'stopSending'` (peer code, or `undefined`
 when it does not map to a WebTransport code), and `'close'` (final event). Listeners for
 an incoming stream should be attached synchronously inside the `'stream'` listener;
 native handlers are installed before the stream is published, so nothing is lost
 before then. Session `'close'` is followed by `'close'` on its remaining streams.
-`getStatistics()` and sends remain callable after close (sends return `'state'`).
+`getStatistics()` and sends remain callable after close (sends return `'closed'`).
 
 Server and session statistics gain the `streams_*`, `active_streams` and `stream_*`
 fields documented under [statistics](api.md#statistics); they are snake_case `bigint`s

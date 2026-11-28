@@ -34,7 +34,7 @@ class Server
     // (their cause is EndpointStopped), waits up to close_timeout_ms for the peers' FINs,
     // then behaves like Stop. Blocks like Stop.
     void Shutdown(uint32_t timeout_ms, uint32_t code = 0, std::string_view reason = {});
-    ServerStatistics GetStatistics() const;
+    EndpointStatistics GetStatistics() const;
     // Transactional TLS rotation for new connections; live sessions stay open.
     bool ReloadCertificate(const std::string &certificate_file, const std::string &private_key_file,
                            std::string &error);

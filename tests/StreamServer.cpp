@@ -41,18 +41,18 @@ struct Line
     }
 };
 
-const char *Name(libwt::StreamSendResult result)
+const char *Name(libwt::SendResult result)
 {
     switch (result)
     {
-    case libwt::DatagramResult::Accepted:
+    case libwt::SendResult::Accepted:
         return "Accepted";
-    case libwt::DatagramResult::Size:
-        return "Size";
-    case libwt::DatagramResult::Queue:
-        return "Queue";
-    case libwt::DatagramResult::State:
-        return "State";
+    case libwt::SendResult::TooLarge:
+        return "TooLarge";
+    case libwt::SendResult::QueueFull:
+        return "QueueFull";
+    case libwt::SendResult::Closed:
+        return "Closed";
     default:
         return "Error";
     }
@@ -214,8 +214,9 @@ void OnEvent(const std::shared_ptr<SessionState> &session,
                << " local=" << stream.IsLocal() << " bidi=" << stream.IsBidirectional()
                << " rx=" << s.bytes_received << " chunks=" << s.chunks_received
                << " tx=" << s.bytes_sent << " sends=" << s.sends
-               << " rej_size=" << s.send_rejected_size << " rej_queue=" << s.send_rejected_queue
-               << " rej_state=" << s.send_rejected_state << " errors=" << s.send_errors
+               << " rej_too_large=" << s.send_rejected_too_large
+               << " rej_queue_full=" << s.send_rejected_queue_full
+               << " rej_closed=" << s.send_rejected_closed << " errors=" << s.send_errors
                << " queued=" << s.queued_bytes << " callback_errors=" << s.callback_errors;
         return;
     }
@@ -279,9 +280,9 @@ void Stats(const char *tag, uint64_t session, const libwt::SessionStatistics &s)
            << " closed=" << s.streams_closed << " active=" << s.active_streams
            << " rx=" << s.stream_bytes_received << " chunks=" << s.stream_chunks_received
            << " tx=" << s.stream_bytes_sent << " sends=" << s.stream_sends
-           << " rej_size=" << s.stream_send_rejected_size
-           << " rej_queue=" << s.stream_send_rejected_queue
-           << " rej_state=" << s.stream_send_rejected_state << " errors=" << s.stream_send_errors
+           << " rej_too_large=" << s.stream_send_rejected_too_large
+           << " rej_queue_full=" << s.stream_send_rejected_queue_full
+           << " rej_closed=" << s.stream_send_rejected_closed << " errors=" << s.stream_send_errors
            << " queued=" << s.stream_queued_bytes << " callback_errors=" << s.callback_errors;
 }
 } // namespace
@@ -451,7 +452,7 @@ int main(int argc, char **argv)
             std::lock_guard<std::mutex> lock(state->mutex);
             kept = std::move(state->kept);
         }
-        // Sends after close are rejected with State; do them before sampling the counters.
+        // Sends after close are rejected with Closed; do them before sampling the counters.
         const auto after_close = kept.empty() ? "n/a" : Name(kept.front()->Send("x", 1));
         // Every stream must have seen Closed before on_close runs.
         Stats("ON_CLOSE_STATS", session->Id(), session->GetStatistics());
@@ -490,9 +491,9 @@ int main(int argc, char **argv)
            << " rejected=" << s.streams_rejected << " closed=" << s.streams_closed
            << " active=" << s.active_streams << " rx=" << s.stream_bytes_received
            << " chunks=" << s.stream_chunks_received << " tx=" << s.stream_bytes_sent
-           << " sends=" << s.stream_sends << " rej_size=" << s.stream_send_rejected_size
-           << " rej_queue=" << s.stream_send_rejected_queue
-           << " rej_state=" << s.stream_send_rejected_state << " errors=" << s.stream_send_errors
+           << " sends=" << s.stream_sends << " rej_too_large=" << s.stream_send_rejected_too_large
+           << " rej_queue_full=" << s.stream_send_rejected_queue_full
+           << " rej_closed=" << s.stream_send_rejected_closed << " errors=" << s.stream_send_errors
            << " queued=" << s.stream_queued_bytes << " sessions=" << s.sessions_accepted
            << " callback_errors=" << s.callback_errors << " sessions_closed=" << s.sessions_closed
            << " active_sessions=" << s.active_sessions;
