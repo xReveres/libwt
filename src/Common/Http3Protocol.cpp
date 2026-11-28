@@ -47,6 +47,8 @@ bool detail::Endpoint::Connection::Capsules(Stream &stream, const uint8_t *data,
 
 void detail::Endpoint::Connection::Process(Stream &stream)
 {
+    if (std::lock_guard<std::mutex> lock(send_mutex); closing)
+        return; // Input buffered before Shutdown must not open streams or send.
     size_t consumed = 0;
     if (stream.kind == UINT64_MAX)
     {

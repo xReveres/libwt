@@ -334,7 +334,7 @@ void Run(const uint8_t *data, size_t size)
             {
             case 0:
                 if (fake.session)
-                    fake.session->TrySendDatagram("datagram", 8);
+                    fake.session->SendDatagram("datagram", 8);
                 break;
             case 1:
                 if (fake.session)
