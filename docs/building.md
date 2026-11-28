@@ -59,6 +59,7 @@ before loading `bindings/node`.
 | -------------------------- | ---------------------------------- | -------------------------------------------------------------------- |
 | `LIBWT_BUILD_TESTS`        | Top-level: `ON`; subproject: `OFF` | Native test executables and CTest registration                       |
 | `LIBWT_BUILD_EXAMPLES`     | Top-level: `ON`; subproject: `OFF` | Native echo executable; also built when tests are enabled            |
+| `LIBWT_BUILD_BENCH`        | `OFF`                              | `wt_bench` native benchmark; see [performance](performance.md)       |
 | `LIBWT_BUILD_NODE`         | `OFF`                              | Build the Node-API addon                                             |
 | `LIBWT_SHARED`             | `ON`                               | Build `wt` as a shared library; `OFF` builds a static PIC library    |
 | `LIBWT_USE_SYSTEM_MSQUIC`  | `OFF`                              | Find installed MsQuic headers and shared library                     |

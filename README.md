@@ -136,6 +136,7 @@ and the browser example. A successful send means queued, not delivered.
 | [Node.js API](docs/node.md)                | Server and Client APIs, queues, environment variable    |
 | [Development](docs/development.md)         | Test suites, formatting, contribution workflow          |
 | [Troubleshooting](docs/troubleshooting.md) | Build, TLS, admission, datagrams, streams, shutdown     |
+| [Performance](docs/performance.md)         | Benchmarks (`wt_bench`), scenarios, results             |
 
 ## Roadmap
 
