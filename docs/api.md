@@ -72,6 +72,7 @@ environment variables or configuration files.
 | `max_incoming_bidirectional_streams`  | `16`          | Concurrent client-opened bidirectional streams per session; `0` disables             |
 | `max_incoming_unidirectional_streams` | `16`          | Concurrent client-opened unidirectional streams per session; `0` disables            |
 | `stream_send_queue_bytes`             | `256 KiB`     | Per-stream bound on bytes accepted by `Send` and not yet completed by MsQuic         |
+| `default_stream_priority`             | `0x7FFF`      | Send priority of every new stream, local or peer-opened (see `Stream::SetPriority`)  |
 | `close_timeout_ms`                    | `1000`        | How long `Session::Close` waits for the peer's FIN; see [session end](#session-end)  |
 | `on_request`                          | Unset         | `bool(const Request&)`; unset or false rejects CONNECT with 403                      |
 | `on_session`                          | Unset         | `void(const SessionPtr&)`; called after HTTP 200 is queued and sending is enabled    |
@@ -215,18 +216,19 @@ config.on_session = [](const libwt::SessionPtr &session) {
 };
 ```
 
-| Method                                            | Behavior                                                                       |
-| ------------------------------------------------- | ------------------------------------------------------------------------------ |
-| `uint64_t Id() const`                             | QUIC stream ID; `UINT64_MAX` for a server-opened stream until MsQuic starts it |
-| `uint64_t SessionId() const`                      | ID of the owning session                                                       |
-| `bool IsBidirectional() const`, `IsLocal() const` | Stream direction; whether the server opened it                                 |
-| `SendResult Send(data, size, fin = false)`        | Copies and queues data; `fin` finishes the send side afterwards                |
-| `SendResult Finish()`                             | Finishes the send side (FIN)                                                   |
-| `void Reset(uint32_t code = 0)`                   | Abruptly ends the send side (RESET_STREAM)                                     |
-| `void StopSending(uint32_t code = 0)`             | Asks the peer to stop sending (STOP_SENDING)                                   |
-| `void SetDataHandler(DataHandler handler)`        | `void(Stream&, const uint8_t*, size_t)`; a null handler pauses receiving       |
-| `void SetEventHandler(EventHandler handler)`      | `void(Stream&, const StreamEvent&)`                                            |
-| `StreamStatistics GetStatistics() const`          | Per-stream counters                                                            |
+| Method                                                       | Behavior                                                                                                                                                                                             |
+| ------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `uint64_t Id() const`                                        | QUIC stream ID; `UINT64_MAX` for a server-opened stream until MsQuic starts it                                                                                                                       |
+| `uint64_t SessionId() const`                                 | ID of the owning session                                                                                                                                                                             |
+| `bool IsBidirectional() const`, `IsLocal() const`            | Stream direction; whether the server opened it                                                                                                                                                       |
+| `SendResult Send(data, size, fin = false)`                   | Copies and queues data; `fin` finishes the send side afterwards                                                                                                                                      |
+| `SendResult Finish()`                                        | Finishes the send side (FIN)                                                                                                                                                                         |
+| `void Reset(uint32_t code = 0)`                              | Abruptly ends the send side (RESET_STREAM)                                                                                                                                                           |
+| `void StopSending(uint32_t code = 0)`                        | Asks the peer to stop sending (STOP_SENDING)                                                                                                                                                         |
+| `void SetDataHandler(DataHandler handler)`                   | `void(Stream&, const uint8_t*, size_t)`; a null handler pauses receiving                                                                                                                             |
+| `void SetEventHandler(EventHandler handler)`                 | `void(Stream&, const StreamEvent&)`                                                                                                                                                                  |
+| `StreamStatistics GetStatistics() const`                     | Per-stream counters                                                                                                                                                                                  |
+| `bool SetPriority(uint16_t)`, `uint16_t GetPriority() const` | Send priority, 0 (lowest) to 0xFFFF; MsQuic sends queued data of higher-priority streams first, equal ones round-robin. Ordering only, not a bandwidth guarantee. `SetPriority` is false once closed |
 
 **Byte streams.** A stream has no message boundaries and chunk boundaries are arbitrary:
 one `Send` can arrive as many chunks and many sends as one. Frame messages yourself,

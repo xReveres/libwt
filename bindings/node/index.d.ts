@@ -188,6 +188,12 @@ export class WebTransportReceiveStream extends ReadableStream<Buffer> {
 export class WebTransportSendStream extends WritableStream<Uint8Array> {
   private constructor();
   readonly id: bigint | null;
+  /**
+   * Larger values are sent first when streams of one connection compete (no sendGroup). Mapped
+   * onto MsQuic's uint16 priority as `clamp(sendOrder, -32767, 32768) + 32767`; `null` (default)
+   * and 0 are the default priority. Fractions are truncated; non-numbers throw TypeError.
+   */
+  sendOrder: number | null;
   getStats(): Promise<StreamStatistics>;
   /** close() sends FIN; abort(reason) resets with `reason.streamErrorCode` (default 0). */
 }
@@ -222,8 +228,12 @@ export class Session {
   readonly incomingBidirectionalStreams: ReadableStream<WebTransportBidirectionalStream>;
   readonly incomingUnidirectionalStreams: ReadableStream<WebTransportReceiveStream>;
   /** Rejects with WebTransportError when the session is closed. */
-  createBidirectionalStream(): Promise<WebTransportBidirectionalStream>;
-  createUnidirectionalStream(): Promise<WebTransportSendStream>;
+  createBidirectionalStream(options?: {
+    sendOrder?: number | null;
+  }): Promise<WebTransportBidirectionalStream>;
+  createUnidirectionalStream(options?: {
+    sendOrder?: number | null;
+  }): Promise<WebTransportSendStream>;
   /**
    * Sends CLOSE_WEBTRANSPORT_SESSION; `closed` resolves when the peer finishes the CONNECT stream
    * or `closeTimeoutMs` passes. Throws RangeError for a `closeCode` outside uint32 and TypeError

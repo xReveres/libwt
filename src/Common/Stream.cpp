@@ -28,6 +28,34 @@ StreamStatistics Stream::GetStatistics() const
 {
     return impl_->counters.Snapshot();
 }
+// MsQuic's SetParam waits for the connection worker, which may be waiting for the stream
+// mutex, so the handle is used outside it; handle_users keeps Release from closing it meanwhile.
+bool Stream::SetPriority(uint16_t priority)
+{
+    HQUIC handle;
+    {
+        std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+        if (!(handle = impl_->handle))
+            return false;
+        ++impl_->handle_users;
+    }
+    const bool set = QUIC_SUCCEEDED(
+        impl_->api->SetParam(handle, QUIC_PARAM_STREAM_PRIORITY, sizeof(priority), &priority));
+    if (set)
+        impl_->priority = priority;
+    bool close;
+    {
+        std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+        close = !--impl_->handle_users && impl_->close_deferred;
+    }
+    if (close)
+        impl_->api->StreamClose(handle);
+    return set;
+}
+uint16_t Stream::GetPriority() const
+{
+    return impl_->priority;
+}
 SendResult Stream::Finish()
 {
     return Send(nullptr, 0, true);

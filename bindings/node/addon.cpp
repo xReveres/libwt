@@ -1291,6 +1291,19 @@ napi_value StreamId(napi_env env, napi_callback_info info)
                      return Optional(env, id != UINT64_MAX, id);
                  });
 }
+napi_value StreamPriority(napi_env env, napi_callback_info info)
+{
+    // (stream, priority 0..65535)
+    return Guard(env,
+                 [&]
+                 {
+                     auto args = Args(env, info, 2);
+                     uint32_t priority;
+                     Check(env, napi_get_value_uint32(env, args[1], &priority));
+                     UnwrapStream(env, args[0])->stream->SetPriority(priority);
+                     return Undefined(env);
+                 });
+}
 napi_value ServerStats(napi_env env, napi_callback_info info)
 {
     return Guard(env,
@@ -1370,6 +1383,8 @@ napi_value Init(napi_env env, napi_value exports)
         {"streamAction", nullptr, StreamAction, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"streamPause", nullptr, StreamPause, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"streamStatistics", nullptr, StreamStats, nullptr, nullptr, nullptr, napi_default,
+         nullptr},
+        {"streamPriority", nullptr, StreamPriority, nullptr, nullptr, nullptr, napi_default,
          nullptr},
         {"streamId", nullptr, StreamId, nullptr, nullptr, nullptr, napi_default, nullptr}};
     Check(env, napi_define_properties(env, exports, sizeof(methods) / sizeof(methods[0]), methods));

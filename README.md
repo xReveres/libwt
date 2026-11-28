@@ -11,6 +11,7 @@ then handle each accepted session through the C++ callback API or Node.js events
 
 - Datagram send and receive with copied outgoing payloads and explicit rejection reasons; `MaxDatagramSize()` reports the current payload limit.
 - Bidirectional streams (client- or server-opened) and unidirectional streams (server-opened send-only, client-opened receive-only) on the same session, with bounded per-stream send queues, flow-controlled receive, and per-stream statistics.
+- Per-stream send priorities: `Stream::SetPriority`, `EndpointConfig::default_stream_priority`, and `sendOrder` in Node.js.
 - Session close codes and reasons: `Session::Close(code, reason)` sends the WebTransport CLOSE capsule, and `on_close` reports why every session ended.
 - Graceful shutdown for rolling restarts: `Server::Shutdown` sends GOAWAY and DRAIN, and sessions get a drain handler (`Session::SetDrainHandler`, `Session::Drain`).
 - Request metadata and admission checks before a session is exposed to the application.

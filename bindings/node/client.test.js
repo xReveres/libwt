@@ -384,6 +384,38 @@ test('writes larger than the send queue are split and wait for the native drain'
   for (const result of results) assert.deepEqual(result, data);
 });
 
+test('sendOrder getter, setter and creation option', async (t) => {
+  const { cs } = await connected(t);
+  const uni = await cs.createUnidirectionalStream({ sendOrder: 5 });
+  assert.equal(uni.sendOrder, 5);
+  uni.sendOrder = -(2 ** 40);
+  assert.equal(uni.sendOrder, -(2 ** 40));
+  uni.sendOrder = null;
+  assert.equal(uni.sendOrder, null);
+  assert.throws(() => (uni.sendOrder = 'x'), TypeError);
+  const bidi = await cs.createBidirectionalStream({ sendOrder: 2 ** 40 });
+  assert.equal(bidi.writable.sendOrder, 2 ** 40);
+  assert.equal((await cs.createUnidirectionalStream()).sendOrder, null);
+});
+
+test('a higher sendOrder finishes first when two streams compete', async (t) => {
+  const { cs, ss } = await connected(t, {}, { streamSendQueueBytes: 4 << 20 });
+  const trials = 6;
+  let highFirst = 0;
+  for (let i = 0; i < trials; ++i) {
+    const finished = [];
+    const low = (await cs.createUnidirectionalStream({ sendOrder: -100 })).getWriter();
+    const high = (await cs.createUnidirectionalStream({ sendOrder: 100 })).getWriter();
+    await Promise.all([low.write(Buffer.alloc(2 << 20, 1)), high.write(Buffer.alloc(2 << 20, 2))]);
+    await Promise.all([low.close(), high.close()]);
+    for (let n = 0; n < 2; ++n)
+      readAll(await first(ss.incomingUnidirectionalStreams)).then((data) => finished.push(data[0]));
+    while (finished.length < 2) await sleep(10);
+    highFirst += finished[0] === 2;
+  }
+  assert.ok(highFirst >= 4, `high finished first in ${highFirst}/${trials}`);
+});
+
 test('writing to a stream after the session ended rejects', async (t) => {
   const { cs } = await connected(t);
   const { writable } = await cs.createBidirectionalStream();

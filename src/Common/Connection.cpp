@@ -562,7 +562,15 @@ QUIC_STATUS detail::Endpoint::Connection::OnStream(Stream &stream, QUIC_STREAM_E
 void detail::Endpoint::Connection::Release(Stream &stream)
 {
     HQUIC quic = std::exchange(stream.handle, nullptr);
-    owner.api->StreamClose(quic);
+    bool deferred = false;
+    if (stream.app)
+    {
+        auto &a = *stream.app->impl_;
+        std::lock_guard<std::recursive_mutex> lock(a.mutex);
+        deferred = a.close_deferred = a.handle_users > 0; // The last SetPriority closes it.
+    }
+    if (!deferred)
+        owner.api->StreamClose(quic);
     std::lock_guard<std::mutex> lock(streams_mutex);
     streams.erase(quic);
 }
@@ -626,6 +634,7 @@ StreamPtr detail::Endpoint::Connection::OpenStream(uint64_t id, bool bidirection
     const auto session_stream = session_stream_id;
     // FinishSession now sees the stream and waits on app.mutex to close it.
     lock.unlock();
+    stream->app->SetPriority(owner.Config().default_stream_priority);
     if (QUIC_FAILED(owner.api->StreamStart(
             stream->handle, QUIC_STREAM_START_FLAG_IMMEDIATE | QUIC_STREAM_START_FLAG_FAIL_BLOCKED |
                                 QUIC_STREAM_START_FLAG_SHUTDOWN_ON_FAIL)))
@@ -706,6 +715,7 @@ void detail::Endpoint::Connection::AcceptStream(Stream &stream, uint64_t session
     stream.kind = bidirectional ? WebTransportStreamFrame : WebTransportUnidirectionalStream;
     stream.app = NewAppStream(current, bidirectional, false);
     stream.app->impl_->handle = stream.handle;
+    stream.app->SetPriority(owner.Config().default_stream_priority);
     stream.app->impl_->id = stream.id;
     stream.input.erase(stream.input.begin(), stream.input.begin() + header_bytes);
     owner.Log(LogLevel::Debug, bidirectional ? "bidirectional stream started by peer"

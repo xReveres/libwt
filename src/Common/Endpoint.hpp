@@ -46,6 +46,11 @@ struct Stream::Impl
     std::recursive_mutex mutex;
     HQUIC handle = nullptr; // Null once Closed; only then may MsQuic close it.
     std::atomic<uint64_t> id{UINT64_MAX};
+    std::atomic<uint16_t> priority{0x7FFF}; // As last set; MsQuic's own default is 0x7FFF.
+    // SetPriority calls using handle outside the mutex; Release then leaves StreamClose to
+    // the last of them (close_deferred).
+    unsigned handle_users = 0;
+    bool close_deferred = false;
     uint64_t session_id = 0;
     bool bidirectional = false;
     bool local = false;

@@ -122,6 +122,8 @@ struct EndpointConfig
     uint32_t close_timeout_ms = 1000;
     // Per-stream bound on bytes accepted by Stream::Send and not yet completed by MsQuic.
     size_t stream_send_queue_bytes = 256 * 1024;
+    // Send priority given to every new stream, local or peer-opened (see Stream::SetPriority).
+    uint16_t default_stream_priority = 0x7FFF;
 
     // Callbacks are serialized per connection, but different connections may run
     // concurrently. Do not stop/destruct the owning Server or Client from a callback.
@@ -166,6 +168,12 @@ class Stream
     void SetDataHandler(DataHandler handler);
     void SetEventHandler(EventHandler handler);
     StreamStatistics GetStatistics() const;
+    // Send priority: when several streams of a connection have data queued, MsQuic sends the
+    // higher value first (0 lowest, 0xFFFF highest, EndpointConfig::default_stream_priority
+    // initially); streams of equal priority share the connection round-robin. It only orders
+    // sending, so it is a strong preference, not a bandwidth guarantee. False once closed.
+    bool SetPriority(uint16_t priority);
+    uint16_t GetPriority() const;
 
     Stream(const Stream &) = delete;
     Stream &operator=(const Stream &) = delete;

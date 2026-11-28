@@ -85,6 +85,7 @@ class StreamCore {
   recvOpen = false;
   sendOpen = false;
   held = false; // Native receive is paused because the ReceiveStream's queue is full.
+  sendOrder = null;
   waiter = null; // Resolves when the native send queue drains.
   constructor(endpoint, handle, info, limits) {
     this.endpoint = endpoint;
@@ -226,6 +227,18 @@ class WebTransportSendStream extends WritableStream {
   get id() {
     return native.streamId(this.#core.handle);
   }
+  // Like browsers' sendOrder: a larger value is sent first when streams compete. It maps onto
+  // MsQuic's uint16 priority as clamp(sendOrder, -32767, 32768) + 32767, so orders outside that
+  // range tie at the ends; null (the default) and 0 both mean the default priority 32767.
+  get sendOrder() {
+    return this.#core.sendOrder;
+  }
+  set sendOrder(value) {
+    if (value !== null && !Number.isFinite(Number(value))) throw new TypeError('Invalid sendOrder');
+    this.#core.sendOrder = value === null ? null : Math.trunc(Number(value));
+    const order = this.#core.sendOrder ?? 0;
+    native.streamPriority(this.#core.handle, Math.min(Math.max(order, -32767), 32768) + 32767);
+  }
   async getStats() {
     return native.streamStatistics(this.#core.handle);
   }
@@ -307,14 +320,16 @@ class Session {
     if (typeof reason !== 'string') throw new TypeError('reason must be a string');
     native.close(this.#handle, errorCode(closeCode, 'closeCode'), reason);
   }
-  async createBidirectionalStream() {
+  async createBidirectionalStream({ sendOrder = null } = {}) {
     const core = this.#open(this.#handle, true);
     if (!core) throw sessionEnded();
+    core.writable.sendOrder = sendOrder;
     return pair(core);
   }
-  async createUnidirectionalStream() {
+  async createUnidirectionalStream({ sendOrder = null } = {}) {
     const core = this.#open(this.#handle, false);
     if (!core) throw sessionEnded();
+    core.writable.sendOrder = sendOrder;
     return core.writable;
   }
   statistics() {

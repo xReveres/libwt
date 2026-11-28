@@ -109,6 +109,7 @@ struct Events
     std::vector<std::shared_ptr<StreamRec>> client_streams; // Peer-opened, seen by the client.
     std::string server_bidi_received;                        // Data the server got on its own bidi.
     std::string server_stream_data;                          // Data on client-opened bidi (server).
+    std::vector<uint64_t> server_uni_finished;               // Stream ids, in finish order.
 };
 
 template <class P> bool WaitUntil(Events &e, P pred, int ms = kWaitMs)
@@ -177,7 +178,9 @@ struct Fixture
                     });
                 else
                     st->SetDataHandler([](Stream &, const uint8_t *, size_t) {});
-                st->SetEventHandler([](Stream &x, const StreamEvent &ev2) {
+                st->SetEventHandler([e](Stream &x, const StreamEvent &ev2) {
+                    if (ev2.type == StreamEventType::Finished && !x.IsBidirectional())
+                        Update(*e, [&] { e->server_uni_finished.push_back(x.Id()); });
                     if (ev2.type == StreamEventType::Finished && x.IsBidirectional())
                         x.Finish();
                 });
@@ -217,6 +220,7 @@ struct Fixture
         ClientConfig c;
         c.url = "https://127.0.0.1:" + std::to_string(to_port) + "/chat/room";
         c.origin = "https://example.test";
+        c.stream_send_queue_bytes = 4 << 20;
         if (!trust_system)
             c.verify_certificate = [](const uint8_t *, size_t) { return true; };
         Events *e = &ev;
@@ -458,6 +462,68 @@ bool TestClientBidiStream()
     std::lock_guard<std::mutex> lock(f.ev.m);
     CHECK(rec->data == "hello");
     CHECK(f.ev.server_stream_data == "hello");
+    return true;
+}
+
+bool TestStreamPriority()
+{
+    Fixture f;
+    CHECK(f.Up());
+    SessionPtr s;
+    {
+        std::lock_guard<std::mutex> lock(f.ev.m);
+        s = f.ev.client_session;
+    }
+    auto probe = s->OpenBidirectionalStream();
+    CHECK(probe->GetPriority() == 0x7FFF);
+    CHECK(probe->SetPriority(1234));
+    CHECK(probe->GetPriority() == 1234);
+    CHECK(probe->SetPriority(0xFFFF) && probe->GetPriority() == 0xFFFF);
+    probe->Reset();
+    // Two bulk streams compete on one connection; the high one is queued second.
+    const std::string bulk(2 << 20, 'x');
+    constexpr int kTrials = 10;
+    int high_first = 0;
+    for (int i = 0; i < kTrials; ++i)
+    {
+        Update(f.ev, [&] { f.ev.server_uni_finished.clear(); });
+        auto low = s->OpenUnidirectionalStream();
+        auto high = s->OpenUnidirectionalStream();
+        CHECK(low && high && low->SetPriority(100) && high->SetPriority(60000));
+        CHECK(low->Send(bulk.data(), bulk.size(), true) == SendResult::Accepted);
+        CHECK(high->Send(bulk.data(), bulk.size(), true) == SendResult::Accepted);
+        CHECK(WaitUntil(f.ev, [&] { return f.ev.server_uni_finished.size() == 2; }));
+        std::lock_guard<std::mutex> lock(f.ev.m);
+        // The high stream was opened second, so it has the larger id.
+        high_first += f.ev.server_uni_finished[0] > f.ev.server_uni_finished[1];
+    }
+    CHECK(high_first >= 7);
+    // SetPriority uses the MsQuic handle outside the stream mutex: race it with the session
+    // closing (which closes the stream's handle) so the sanitizers see any use after close.
+    for (int i = 0; i < 5; ++i)
+    {
+        Fixture r;
+        CHECK(r.Up());
+        SessionPtr rs;
+        {
+            std::lock_guard<std::mutex> lock(r.ev.m);
+            rs = r.ev.client_session;
+        }
+        auto racing = rs->OpenBidirectionalStream();
+        CHECK(racing);
+        std::atomic<bool> stop{false};
+        std::thread setter([&] {
+            for (uint16_t p = 0; !stop; ++p)
+                racing->SetPriority(p);
+        });
+        rs->Close();
+        bool closed = false; // Polled without the fixture lock: SetPriority waits for MsQuic.
+        for (int t = 0; t < 500 && !(closed = !racing->SetPriority(1)); ++t)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        CHECK(closed);
+        stop = true;
+        setter.join();
+    }
     return true;
 }
 
@@ -883,6 +949,7 @@ int main()
         {"log levels", TestLogLevels},
         {"datagram echo", TestDatagramEcho},
         {"client bidi stream", TestClientBidiStream},
+        {"stream priority", TestStreamPriority},
         {"server-opened streams", TestServerOpenedStreams},
         {"close", TestClose},
         {"close info", TestCloseInfo},
@@ -898,11 +965,13 @@ int main()
     };
     int failed = 0;
     for (const Test &t : tests)
+    {
         if (!t.fn())
         {
             std::fprintf(stderr, "FAILED: %s\n", t.name);
             ++failed;
         }
+    }
     std::error_code ec;
     std::filesystem::remove_all(g_dir, ec);
     return failed ? EXIT_FAILURE : EXIT_SUCCESS;
