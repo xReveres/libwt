@@ -33,6 +33,8 @@ jobs:
         run: python3 tests/SessionStatisticsTest.py
       - name: WebTransport stream lifecycle
         run: python3 tests/StreamTest.py
+      - name: Session close
+        run: python3 tests/CloseTest.py
       - name: HTTP/3 protocol boundaries
         run: python3 tests/ProtocolRuntimeTest.py
       - name: Configure Node
@@ -135,7 +137,7 @@ jobs:
       - name: CTest protocol and lifecycle
         run: ctest --preset asan
       - name: Python suites
-        run: for t in Stream Interop SessionStatistics ProtocolRuntime; do python3 tests/${t}Test.py --build-dir build/asan; done
+        run: for t in Stream Close Interop SessionStatistics ProtocolRuntime; do python3 tests/${t}Test.py --build-dir build/asan; done
         env:
           ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
           UBSAN_OPTIONS: print_stacktrace=1
