@@ -118,3 +118,35 @@ jobs:
           ! nm -D --defined-only "$plugin" | grep -iE ' (SSL|EVP|CRYPTO|OPENSSL|BIO|X509|Ms?Quic|Cxplat|Quic)'
           nm -D --defined-only "$plugin" | grep -w libwt_plugin_probe
           python3 -c "import ctypes, sys; sys.exit(ctypes.CDLL(sys.argv[1]).libwt_plugin_probe())" "$plugin"
+  asan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Python test dependencies
+        run: python -m pip install aioquic==1.3.0 cryptography==46.0.5
+      - name: Configure ASan and UBSan
+        run: cmake --preset asan
+      - name: Build ASan and UBSan
+        run: cmake --build --preset asan -j4
+      - name: CTest protocol and lifecycle
+        run: ctest --preset asan
+      - name: WebTransport stream lifecycle
+        run: python3 tests/StreamTest.py --build-dir build/asan
+        env:
+          ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1
+  tsan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - name: Configure TSan
+        run: cmake --preset tsan
+      - name: Build TSan
+        run: cmake --build --preset tsan -j4
+      - name: CTest protocol and lifecycle
+        run: ctest --preset tsan

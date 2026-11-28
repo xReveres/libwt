@@ -1,0 +1,3 @@
+# MsQuic synchronises through its own lock-free primitives, which TSan cannot model.
+# Only races whose top frame is inside MsQuic sources are hidden; libwt frames stay checked.
+race_top:msquic-src/src/

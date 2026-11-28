@@ -13,9 +13,22 @@ option(LIBWT_BUILD_EXAMPLES "Build examples" ${PROJECT_IS_TOP_LEVEL})
 option(LIBWT_BUILD_NODE "Build Node-API bindings" OFF)
 option(LIBWT_SHARED "Build libwt as a shared library" ON)
 option(LIBWT_USE_SYSTEM_MSQUIC "Use installed MsQuic headers and shared library" OFF)
+set(LIBWT_SANITIZE
+    ""
+    CACHE STRING "Sanitizer for libwt and MsQuic: address (with UBSan) or thread")
 set(LIBWT_MSQUIC_SOURCE_DIR
     ""
     CACHE PATH "Existing MsQuic checkout with OpenSSL")
+if(LIBWT_SANITIZE STREQUAL "address")
+    add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer
+                        -fno-sanitize-recover=undefined)
+    add_link_options(-fsanitize=address,undefined)
+elseif(LIBWT_SANITIZE STREQUAL "thread")
+    add_compile_options(-fsanitize=thread)
+    add_link_options(-fsanitize=thread)
+elseif(LIBWT_SANITIZE)
+    message(FATAL_ERROR "LIBWT_SANITIZE must be empty, address or thread")
+endif()
 include(GNUInstallDirs)
 include(FetchContent)
 find_package(Threads REQUIRED)

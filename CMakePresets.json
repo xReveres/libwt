@@ -26,6 +26,22 @@
         "QUIC_USE_EXTERNAL_OPENSSL": "ON",
         "QUIC_OPENSSL_ROOT_DIR": "$env{LIBWT_OPENSSL_ROOT}"
       }
+    },
+    {
+      "name": "asan",
+      "inherits": "default",
+      "binaryDir": "${sourceDir}/build/asan",
+      "cacheVariables": {
+        "LIBWT_SANITIZE": "address"
+      }
+    },
+    {
+      "name": "tsan",
+      "inherits": "default",
+      "binaryDir": "${sourceDir}/build/tsan",
+      "cacheVariables": {
+        "LIBWT_SANITIZE": "thread"
+      }
     }
   ],
   "buildPresets": [
@@ -40,6 +56,14 @@
     {
       "name": "static",
       "configurePreset": "static"
+    },
+    {
+      "name": "asan",
+      "configurePreset": "asan"
+    },
+    {
+      "name": "tsan",
+      "configurePreset": "tsan"
     }
   ],
   "testPresets": [
@@ -54,6 +78,23 @@
       "name": "static",
       "inherits": "default",
       "configurePreset": "static"
+    },
+    {
+      "name": "asan",
+      "inherits": "default",
+      "configurePreset": "asan",
+      "environment": {
+        "ASAN_OPTIONS": "detect_leaks=1:abort_on_error=1",
+        "UBSAN_OPTIONS": "print_stacktrace=1"
+      }
+    },
+    {
+      "name": "tsan",
+      "inherits": "default",
+      "configurePreset": "tsan",
+      "environment": {
+        "TSAN_OPTIONS": "halt_on_error=1 second_deadlock_stack=1 suppressions=${sourceDir}/tsan.supp"
+      }
     }
   ]
 }

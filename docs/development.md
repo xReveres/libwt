@@ -82,6 +82,22 @@ already be installed. The helper launches Chromium with `--no-sandbox`; use it i
 an appropriate test environment. CI does not currently enable this branch, so
 passing the ordinary Python suite does not establish browser compatibility.
 
+### Sanitizers
+
+`LIBWT_SANITIZE=address` (ASan and UBSan) and `LIBWT_SANITIZE=thread` (TSan) build libwt
+and MsQuic with the sanitizer. The `asan` and `tsan` presets use `build/asan` and
+`build/tsan` and set the sanitizer runtime options for `ctest`. CI runs both, plus
+`StreamTest.py` under ASan:
+
+```sh
+cmake --preset asan && cmake --build --preset asan -j"$(nproc)" && ctest --preset asan
+python3 tests/StreamTest.py --build-dir build/asan
+cmake --preset tsan && cmake --build --preset tsan -j"$(nproc)" && ctest --preset tsan
+```
+
+Export `ASAN_OPTIONS=detect_leaks=1:abort_on_error=1` and `UBSAN_OPTIONS=print_stacktrace=1`
+when running the Python suite by hand.
+
 ### CMake consumers and installation
 
 Check installed-package consumption after native changes:
@@ -161,4 +177,4 @@ and admission rules. Include upstream provenance when changing vendored sources.
 
 A successful build or CTest run is separate evidence from protocol interoperability,
 browser behavior, or performance. Report those checks separately. There are no
-dedicated benchmark or sanitizer presets in the current repository.
+dedicated benchmark presets in the current repository.
